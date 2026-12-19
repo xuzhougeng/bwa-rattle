@@ -1,0 +1,6 @@
+# bench.sh 的用例：id <TAB> bwa 之后的参数；@T@ 由 bench.sh 换成线程数。
+# 都用 -K 固定批大小，使工作量与线程数无关。
+eco_pe150	mem -t @T@ -K 10000000 idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq
+h21_pe150	mem -t @T@ -K 10000000 idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq
+h21_se250	mem -t @T@ -K 10000000 idx/chr21 reads/h21_se250.fq
+h21_ont	mem -t @T@ -K 10000000 -x ont2d idx/chr21 reads/h21_ont.fq

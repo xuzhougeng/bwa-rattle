@@ -1,0 +1,4 @@
+@SQ	SN:chrH	LN:300000
+chrH_alt1	0	chrH	100001	60	20000M	*	0	0	*	*
+HLA-A*01:01:01:01	16	chrH	110001	60	8000M	*	0	0	*	*
+not_in_index	0	chrH	1	60	10M	*	0	0	*	*

@@ -1,0 +1,281 @@
+# bwa mem 用例清单（compare.sh / make_golden.sh 的唯一输入）
+#
+# 四列，制表符分隔（id 不能只有大小写不同，macOS 文件系统会混淆）：
+#   id      用例名，也是标准答案文件名
+#   tags    逗号分隔。quick = 快速模式；mt = 多线程；debug = -v 4 往 stdout 打调试信息；
+#           error = 基准以非零码退出（比较退出码和 stdout）；
+#   stdin   "." = /dev/null，否则为重定向到标准输入的文件
+#   args    bwa 之后的全部参数，shell 引号语法；只能用相对路径 idx/ reads/ etc/
+#           （run_case 在临时目录里建好这三个链接）。-o/-f 的输出文件名固定写 out.sam。
+# 改动任何一行后重跑 make_golden.sh 即可，它只重做变化的用例。
+
+# λ 噬菌体：各读长，单端/双端
+lam_se50	quick	.	mem idx/lambda reads/lam_se50.fq
+lam_pe50	quick	.	mem idx/lambda reads/lam_pe50_1.fq reads/lam_pe50_2.fq
+lam_se100	quick	.	mem idx/lambda reads/lam_se100.fq
+lam_pe100	quick	.	mem idx/lambda reads/lam_pe100_1.fq reads/lam_pe100_2.fq
+lam_se150	quick	.	mem idx/lambda reads/lam_se150.fq
+lam_pe150	quick	.	mem idx/lambda reads/lam_pe150_1.fq reads/lam_pe150_2.fq
+lam_se250	quick	.	mem idx/lambda reads/lam_se250.fq
+lam_pe250	quick	.	mem idx/lambda reads/lam_pe250_1.fq reads/lam_pe250_2.fq
+lam_long_pacbio	quick	.	mem -x pacbio idx/lambda reads/lam_long.fq
+
+# 多 contig 合成参考：常规与构造的边界语料（默认参数）
+mul_se100	quick	.	mem idx/multi reads/mul_se100.fq
+mul_pe150	quick	.	mem idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_N	quick	.	mem idx/multi reads/mul_N.fq
+mul_short	quick	.	mem idx/multi reads/mul_short.fq
+mul_random	quick	.	mem idx/multi reads/mul_random.fq
+mul_chimera	quick	.	mem idx/multi reads/mul_chimera.fq
+mul_junction	quick	.	mem idx/multi reads/mul_junction.fq
+mul_shortpe	quick	.	mem idx/multi reads/mul_shortpe_1.fq reads/mul_shortpe_2.fq
+mul_randompe	quick	.	mem idx/multi reads/mul_randompe_1.fq reads/mul_randompe_2.fq
+mul_chimerape	quick	.	mem idx/multi reads/mul_chimerape_1.fq reads/mul_chimerape_2.fq
+mul_junctionpe	quick	.	mem idx/multi reads/mul_junctionpe_1.fq reads/mul_junctionpe_2.fq
+mul_rescue	quick	.	mem idx/multi reads/mul_rescue_1.fq reads/mul_rescue_2.fq
+mul_halfrand	quick	.	mem idx/multi reads/mul_halfrand_1.fq reads/mul_halfrand_2.fq
+mul_bigindel	quick	.	mem idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+mul_mix	quick	.	mem idx/multi reads/mul_mix_1.fq reads/mul_mix_2.fq
+mul_rf	quick	.	mem idx/multi reads/mul_rf_1.fq reads/mul_rf_2.fq
+mul_varlen	quick	.	mem idx/multi reads/mul_varlen_1.fq reads/mul_varlen_2.fq
+mul_wide	quick	.	mem idx/multi reads/mul_wide_1.fq reads/mul_wide_2.fq
+mul_fasta	quick	.	mem idx/multi reads/mul_se.fa
+mul_long_default	quick	.	mem idx/multi reads/mul_pacbio.fq
+mul_alt	quick	.	mem idx/multialt reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_alt_se	quick	.	mem idx/multialt reads/mul_chimera.fq
+
+# 线程数与批大小（-t / -K）；插入片段分布按批估计，所以小批次会走到“pair 太少”的分支
+mul_t1	quick	.	mem -t 1 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_t4	quick,mt	.	mem -t 4 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_t4_K	quick,mt	.	mem -t 4 -K 100000 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_t1_K	quick	.	mem -t 1 -K 100000 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_t3_K_small	quick,mt	.	mem -t 3 -K 3000 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_t0	quick	.	mem -t 0 idx/multi reads/mul_se100.fq
+mul_t16_tiny	quick,mt	.	mem -t 16 idx/multi reads/fmt_one_1.fq reads/fmt_one_2.fq
+mul_K1	quick	.	mem -K 1 idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+mul_t4_K_se	quick,mt	.	mem -t 4 -K 50000 idx/multi reads/mul_se100.fq
+mul_1	quick	.	mem -1 -K 100000 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+mul_t4_1	quick,mt	.	mem -1 -t 4 -K 100000 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+
+# 输入格式
+fmt_gz	quick	.	mem idx/multi reads/mul_pe150_1.fq.gz reads/mul_pe150_2.fq.gz
+fmt_gz_multimember	quick	.	mem idx/multi reads/mul_se100.multi.fq.gz
+fmt_stdin	quick	reads/mul_se100.fq	mem idx/multi -
+fmt_stdin_gz	quick	reads/mul_se100.multi.fq.gz	mem idx/multi -
+fmt_popen	quick	.	mem idx/multi '<gzip -dc reads/mul_pe150_1.fq.gz' '<cat reads/mul_pe150_2.fq'
+fmt_one	quick	.	mem idx/multi reads/fmt_one.fq
+fmt_empty	quick	.	mem idx/multi reads/fmt_empty.fq
+fmt_uneven_2nd_short	quick	.	mem idx/multi reads/fmt_uneven_1.fq reads/fmt_uneven_2.fq
+fmt_uneven_1st_short	quick	.	mem idx/multi reads/fmt_uneven_2.fq reads/fmt_uneven_1.fq
+fmt_crlf	quick	.	mem idx/multi reads/fmt_crlf.fq
+fmt_lower	quick	.	mem idx/multi reads/fmt_lower.fq
+fmt_multiline	quick	.	mem idx/multi reads/fmt_multiline.fq
+fmt_truncated	quick	.	mem idx/multi reads/fmt_truncated.fq
+fmt_badqual	quick	.	mem idx/multi reads/fmt_badqual.fq
+fmt_iupac	quick	.	mem idx/multi reads/fmt_iupac.fq
+fmt_zerolen	quick	.	mem idx/multi reads/fmt_zerolen.fq
+fmt_quals	quick	.	mem idx/multi reads/fmt_quals.fq
+fmt_one_pe	quick	.	mem idx/multi reads/fmt_one_1.fq reads/fmt_one_2.fq
+fmt_empty_pe	quick	.	mem idx/multi reads/fmt_empty.fq reads/fmt_empty.fq
+fmt_empty_2nd	quick	.	mem idx/multi reads/fmt_one_1.fq reads/fmt_empty.fq
+
+# -p 智能配对、-C 注释
+opt_p	quick	.	mem -p idx/multi reads/mul_interleaved.fq
+opt_p_mixed	quick	.	mem -p idx/multi reads/mul_smartpair.fq
+opt_p_mixed_tK	quick,mt	.	mem -p -t 4 -K 20000 idx/multi reads/mul_smartpair.fq
+opt_p_ignored2	quick	.	mem -p idx/multi reads/mul_interleaved.fq reads/mul_comment_2.fq
+opt_p_one	quick	.	mem -p idx/multi reads/fmt_one.fq
+opt_p_I	quick	.	mem -p -I 350,50 idx/multi reads/mul_smartpair.fq
+opt_C	quick	.	mem -C idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+opt_Cp	quick	.	mem -C -p idx/multi reads/mul_interleaved.fq
+
+# 文件头与输出：-R -H -o -f -V
+opt_R	quick	.	mem -R '@RG\tID:foo\tSM:bar\tPL:ILLUMINA' idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+opt_H_str	quick	.	mem -H '@CO\tinserted by -H' idx/multi reads/fmt_one.fq
+opt_H_file	quick	.	mem -H etc/hdr.txt idx/multi reads/fmt_one.fq
+opt_H_multi_R	quick	.	mem -H '@CO\tone' -R '@RG\tID:x y\tSM:s' -H etc/hdr.txt idx/multi reads/fmt_one.fq
+opt_H_sq	quick	.	mem -H etc/hdr_sq.txt idx/lambda reads/lam_se100.fq
+opt_H_bad	quick	.	mem -H not_a_file idx/multi reads/fmt_one.fq
+opt_o	quick	.	mem -o out.sam idx/multi reads/mul_se100.fq
+opt_f	quick	.	mem -f out.sam idx/multi reads/mul_se100.fq
+opt_V	quick	.	mem -V idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+
+# 输出选项，覆盖多 contig/重复/嵌合语料
+opt_M	quick	.	mem -M idx/multi reads/mul_chimera.fq
+opt_Y	quick	.	mem -Y idx/multi reads/mul_chimera.fq
+opt_5	quick	.	mem -5 idx/multi reads/mul_chimera.fq
+opt_q	quick	.	mem -q idx/multi reads/mul_chimera.fq
+opt_5SP	quick	.	mem -5SP idx/multi reads/mul_chimerape_1.fq reads/mul_chimerape_2.fq
+opt_5SPY_T0	quick	.	mem -5SPYT0 idx/multi reads/mul_chimerape_1.fq reads/mul_chimerape_2.fq
+opt_a	quick	.	mem -a idx/multi reads/mul_se100.fq
+opt_a_pe	quick	.	mem -a idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_aM	quick	.	mem -a -M idx/multi reads/mul_chimerape_1.fq reads/mul_chimerape_2.fq
+opt_aY	quick	.	mem -a -Y idx/multi reads/mul_chimera.fq
+opt_S_norescue	quick	.	mem -S idx/multi reads/mul_rescue_1.fq reads/mul_rescue_2.fq
+opt_P_nopair	quick	.	mem -P idx/multi reads/mul_rescue_1.fq reads/mul_rescue_2.fq
+opt_SP	quick	.	mem -S -P idx/multi reads/mul_rescue_1.fq reads/mul_rescue_2.fq
+opt_h0	quick	.	mem -h 0 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_h100	quick	.	mem -h 100 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_h_alt	quick	.	mem -h 2,3 idx/multialt reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_z	quick	.	mem -z 0.5 -h 50 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_u	quick	.	mem -u -h 20 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_u_alt	quick	.	mem -u idx/multialt reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_j	quick	.	mem -j idx/multialt reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_alt_a	quick	.	mem -a idx/multialt reads/mul_chimera.fq
+opt_alt_5	quick	.	mem -5 -Y idx/multialt reads/mul_chimerape_1.fq reads/mul_chimerape_2.fq
+opt_T0	quick	.	mem -T 0 idx/multi reads/mul_short.fq
+opt_T80	quick	.	mem -T 80 idx/multi reads/mul_varlen_1.fq reads/mul_varlen_2.fq
+
+# 插入片段分布 -I 的四种写法
+opt_I1	quick	.	mem -I 350 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_I2	quick	.	mem -I 350,50 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_I3	quick	.	mem -I 350,50,600 idx/multi reads/mul_wide_1.fq reads/mul_wide_2.fq
+opt_I4	quick	.	mem -I 350.5,50.25,600,100 idx/multi reads/mul_mix_1.fq reads/mul_mix_2.fq
+opt_I_wrong	quick	.	mem -I 1000,10 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+opt_I_K	quick,mt	.	mem -t 4 -K 30000 -I 350,50 idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq
+
+# 预设 -x，以及被显式参数覆盖的情形
+opt_x_pacbio	quick	.	mem -x pacbio idx/multi reads/mul_pacbio.fq
+opt_x_pbref	quick	.	mem -x pbref idx/multi reads/mul_pacbio.fq
+opt_x_ont2d	quick	.	mem -x ont2d idx/multi reads/mul_ont.fq
+opt_x_intractg	quick	.	mem -x intractg idx/multi reads/mul_contig.fa
+opt_x_override	quick	.	mem -x ont2d -k 16 -W 30 -A 2 -B 3 -O 2,3 -E 2,1 -L 3,4 -r 5 idx/multi reads/mul_ont.fq
+opt_x_before	quick	.	mem -k 15 -L 10 -x pacbio idx/multi reads/mul_pacbio.fq
+
+# -v：1–3 只影响 stderr，4 以上往 stdout 打印调试信息（单线程、单批次下是确定的）
+opt_v0	quick	.	mem -v 0 idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+opt_v1	quick	.	mem -v 1 idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+opt_v2	quick	.	mem -v 2 idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+opt_v3	quick	.	mem -v 3 idx/multi reads/mul_comment_1.fq reads/mul_comment_2.fq
+dbg_v4_se	quick,debug	.	mem -v 4 idx/multi reads/fmt_multiline.fq
+dbg_v4_pe	quick,debug	.	mem -v 4 idx/multi reads/fmt_uneven_1.fq reads/fmt_uneven_2.fq
+dbg_v4_long	quick,debug	.	mem -v 4 -x pacbio idx/lambda reads/lam_long.fq
+dbg_F	quick	.	mem -F 1 idx/multi reads/mul_se100.fq
+
+# 错误路径：退出码与 stdout
+err_noargs	quick,error	.	mem
+err_noreads	quick,error	.	mem idx/multi
+err_toomany	quick,error	.	mem idx/multi reads/fmt_one.fq reads/fmt_one.fq reads/fmt_one.fq
+err_badopt	quick,error	.	mem -J idx/multi reads/fmt_one.fq
+err_noindex	quick,error	.	mem idx/nonexistent reads/fmt_one.fq
+err_nofile	quick,error	.	mem idx/multi reads/nonexistent.fq
+err_nofile2	quick,error	.	mem idx/multi reads/fmt_one.fq reads/nonexistent.fq
+err_badx	quick,error	.	mem -x foo idx/multi reads/fmt_one.fq
+err_badrg	quick,error	.	mem -R 'ID:foo' idx/multi reads/fmt_one.fq
+err_rg_noid	quick,error	.	mem -R '@RG\tSM:foo' idx/multi reads/fmt_one.fq
+err_rg_tab	quick,error	.	mem -R '@RG	ID:foo' idx/multi reads/fmt_one.fq
+err_mismatch	quick,error	.	mem idx/multi reads/mul_pe150_1.fq reads/fmt_mismatch_2.fq
+
+# 算法与打分参数矩阵：同一组参数各跑一遍合成参考（quick）和 chr21 混合集
+par_k12	quick	.	mem -k 12 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_k12	mt	.	mem -t 4 -K 1000000 -k 12 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_k25	quick	.	mem -k 25 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_k25	mt	.	mem -t 4 -K 1000000 -k 25 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_k31	quick	.	mem -k 31 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_k31	mt	.	mem -t 4 -K 1000000 -k 31 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_w5	quick	.	mem -w 5 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_w5	mt	.	mem -t 4 -K 1000000 -w 5 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_w400	quick	.	mem -w 400 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_w400	mt	.	mem -t 4 -K 1000000 -w 400 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_d10	quick	.	mem -d 10 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_d10	mt	.	mem -t 4 -K 1000000 -d 10 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_d400	quick	.	mem -d 400 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_d400	mt	.	mem -t 4 -K 1000000 -d 400 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+zdrop_noise	quick	.	mem idx/ecoli reads/eco_noise.fq
+zdrop_noise_d50	quick	.	mem -d 50 idx/ecoli reads/eco_noise.fq
+long_d400	full	.	mem -d 400 idx/multi reads/mul_pacbio.fq
+par_r1	quick	.	mem -r 1 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_r1	mt	.	mem -t 4 -K 1000000 -r 1 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_r5	quick	.	mem -r 5.5 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_r5	mt	.	mem -t 4 -K 1000000 -r 5.5 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_y0	quick	.	mem -y 0 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_y0	mt	.	mem -t 4 -K 1000000 -y 0 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_y100	quick	.	mem -y 100 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_y100	mt	.	mem -t 4 -K 1000000 -y 100 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_c10	quick	.	mem -c 10 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_c10	mt	.	mem -t 4 -K 1000000 -c 10 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_c5000	quick	.	mem -c 5000 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_c5000	mt	.	mem -t 4 -K 1000000 -c 5000 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_s1	quick	.	mem -s 1 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_s1	mt	.	mem -t 4 -K 1000000 -s 1 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_s50	quick	.	mem -s 50 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_s50	mt	.	mem -t 4 -K 1000000 -s 50 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_D0	quick	.	mem -D 0 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_D0	mt	.	mem -t 4 -K 1000000 -D 0 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_D09	quick	.	mem -D 0.9 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_D09	mt	.	mem -t 4 -K 1000000 -D 0.9 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_W40	quick	.	mem -W 40 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_W40	mt	.	mem -t 4 -K 1000000 -W 40 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_m0	quick	.	mem -m 0 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_m0	mt	.	mem -t 4 -K 1000000 -m 0 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_m1	quick	.	mem -m 1 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_m1	mt	.	mem -t 4 -K 1000000 -m 1 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_G50	quick	.	mem -G 50 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_G50	mt	.	mem -t 4 -K 1000000 -G 50 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_N2	quick	.	mem -N 2 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_N2	mt	.	mem -t 4 -K 1000000 -N 2 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_X01	quick	.	mem -X 0.1 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_X01	mt	.	mem -t 4 -K 1000000 -X 0.1 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_X09	quick	.	mem -X 0.9 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_X09	mt	.	mem -t 4 -K 1000000 -X 0.9 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_Q0	quick	.	mem -Q 0 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_Q0	mt	.	mem -t 4 -K 1000000 -Q 0 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_Q200	quick	.	mem -Q 200 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_Q200	mt	.	mem -t 4 -K 1000000 -Q 200 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_A2	quick	.	mem -A 2 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_A2	mt	.	mem -t 4 -K 1000000 -A 2 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_A3T50	quick	.	mem -A 3 -T 50 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_A3T50	mt	.	mem -t 4 -K 1000000 -A 3 -T 50 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_B1	quick	.	mem -B 1 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_B1	mt	.	mem -t 4 -K 1000000 -B 1 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_B9	quick	.	mem -B 9 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_B9	mt	.	mem -t 4 -K 1000000 -B 9 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_O2	quick	.	mem -O 2 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_O2	mt	.	mem -t 4 -K 1000000 -O 2 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_O2_12	quick	.	mem -O 2,12 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_O2_12	mt	.	mem -t 4 -K 1000000 -O 2,12 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_E3	quick	.	mem -E 3 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_E3	mt	.	mem -t 4 -K 1000000 -E 3 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_E1_4	quick	.	mem -E 1,4 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_E1_4	mt	.	mem -t 4 -K 1000000 -E 1,4 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_L0	quick	.	mem -L 0 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_L0	mt	.	mem -t 4 -K 1000000 -L 0 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_L20_3	quick	.	mem -L 20,3 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_L20_3	mt	.	mem -t 4 -K 1000000 -L 20,3 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_U0	quick	.	mem -U 0 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_U0	mt	.	mem -t 4 -K 1000000 -U 0 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_U100	quick	.	mem -U 100 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_U100	mt	.	mem -t 4 -K 1000000 -U 100 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+par_combo	quick	.	mem -k 15 -w 50 -d 60 -r 1.2 -c 100 -D 0.3 -A 2 -B 5 -O 8,10 -E 2,3 -L 6,8 -U 20 -T 40 idx/multi reads/mul_bigindel_1.fq reads/mul_bigindel_2.fq
+h21_combo	mt	.	mem -t 4 -K 1000000 -k 15 -w 50 -d 60 -r 1.2 -c 100 -D 0.3 -A 2 -B 5 -O 8,10 -E 2,3 -L 6,8 -U 20 -T 40 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+
+# chr21：默认参数与输出选项，真实的重复序列与 N
+h21_pe150	full	.	mem idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq
+h21_pe150_t4	mt	.	mem -t 4 idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq
+h21_pe150_t4_K	mt	.	mem -t 4 -K 10000000 idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq
+h21_se50	full	.	mem idx/chr21 reads/h21_se50.fq
+h21_se250	full	.	mem idx/chr21 reads/h21_se250.fq
+h21_rep	full	.	mem idx/chr21 reads/h21_rep_1.fq reads/h21_rep_2.fq
+h21_rep_a	mt	.	mem -t 4 -a idx/chr21 reads/h21_rep_1.fq
+h21_rep_h	mt	.	mem -t 4 -h 1000 -z 0.6 idx/chr21 reads/h21_rep_1.fq reads/h21_rep_2.fq
+h21_rescue	full	.	mem idx/chr21 reads/h21_rescue_1.fq reads/h21_rescue_2.fq
+h21_opt_default	mt	.	mem -t 4 -K 1000000 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_M	mt	.	mem -t 4 -K 1000000 -M idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_Y	mt	.	mem -t 4 -K 1000000 -Y idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_5SP	mt	.	mem -t 4 -K 1000000 -5SP idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_a	mt	.	mem -t 4 -K 1000000 -a idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_S	mt	.	mem -t 4 -K 1000000 -S idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_P	mt	.	mem -t 4 -K 1000000 -P idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_opt_I	mt	.	mem -t 4 -K 1000000 -I 350,50 idx/chr21 reads/h21_opt_1.fq reads/h21_opt_2.fq
+h21_ont	mt	.	mem -t 4 -x ont2d idx/chr21 reads/h21_ont.fq
+
+# E. coli：数据量最大的一组；eco_pe150 共 60 Mbp，-t 1 有 6 批、-t 4 有 2 批
+eco_pe100	full	.	mem idx/ecoli reads/eco_pe100_1.fq reads/eco_pe100_2.fq
+eco_pe150	full	.	mem -t 1 idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq
+eco_pe150_t4	mt	.	mem -t 4 idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq
+eco_pe150_t4_K	mt	.	mem -t 4 -K 10000000 idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq
+eco_pe250	full	.	mem idx/ecoli reads/eco_pe250_1.fq reads/eco_pe250_2.fq
+eco_se50	full	.	mem idx/ecoli reads/eco_se50.fq
+eco_chimera	full	.	mem idx/ecoli reads/eco_chimera_1.fq reads/eco_chimera_2.fq
+eco_pacbio	mt	.	mem -t 4 -x pacbio idx/ecoli reads/eco_pacbio.fq
+eco_contig	mt	.	mem -t 4 -x intractg idx/ecoli reads/eco_contig.fa

@@ -1,0 +1,4 @@
+@CO	first comment line
+@PG	ID:upstream	PN:trimmer	CL:trim -q 20\tescaped
+this line does not start with @ and must be skipped
+@CO	last line

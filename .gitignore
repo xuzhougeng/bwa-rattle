@@ -1,0 +1,13 @@
+# 只读参考源码
+/ref/
+# 下载与生成的语料、索引
+/data/
+# 构建产物
+/build/
+# 标准答案（可由 make_golden.sh 重新生成；校验和在 tests/manifests/ 里）
+/golden/
+# compare / bench / selftest 的中间输出
+/work/
+*.o
+*.a
+.DS_Store
