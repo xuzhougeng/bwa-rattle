@@ -1,7 +1,7 @@
 # bwa-rattle
 
 用 Rattle 重新实现 `bwa mem`，要求 stdout 与 bwa v0.7.19（`0.7.19-r1273`）逐字节一致。
-目前仓库里只有基准与验收设施，不依赖 Rattle。
+实现在 `src/`，入口 `src/main.rs` 的开头有模块与 C 源码的对照表；基准与验收设施不依赖 Rattle。
 
 ## 从零跑通
 
@@ -12,17 +12,22 @@ scripts/build_ref_bwa.sh     # 基准 bwa → build/ref-bwa/bwa，编译信息�
 scripts/fetch_data.sh        # 下载 λ、E. coli、hg38 chr21，校验 sha256（-n：离线）
 scripts/make_reads.sh        # 合成多 contig 参考和全部 reads，核对 corpus.sha256
 scripts/make_golden.sh       # 建索引，生成标准答案 golden/
-scripts/compare.sh ./候选     # 逐字节比较；-q 只跑最小语料
-scripts/bench.sh build/ref-bwa/bwa ./候选
+scripts/build_rattle.sh      # Rattle 实现 → build/bwa-rattle/bwa（--dev：不优化，→ build/bwa-rattle-dev/bwa）
+scripts/test_kernels.sh      # 随机对拍：优化过的计算内核与照搬 C 的实现
+scripts/compare.sh build/bwa-rattle/bwa     # 逐字节比较；-q 只跑最小语料
+scripts/bench.sh build/ref-bwa/bwa build/bwa-rattle/bwa
 scripts/selftest.sh          # 验收设施自身的检查
 ```
+
+`build_rattle.sh` 只能在 x86-64 Linux 上运行，需要已构建好的 Rattle 编译器和标准库（默认在 `/data/bwa-rattle`，
+用环境变量 `RATTLE_HOME` 改），以及带静态 libc 的 C 编译器（输入写成 `<命令` 时要调用 libc 的 `popen`，索引用大页要调用 `madvise`）。
+其余脚本不需要 Rattle。
 
 每个脚本开头有完整用法。`compare.sh` 退出码：0 全过，1 有失败，2 环境或用法错误。
 
 ## 基准速度
 
 Rattle 实现要超过的数字：基准 bwa v0.7.19 在 `tests/bench.tsv` 四个用例上的耗时。
-Rattle 实现还没写，所以这里只有基准一列。
 
 | 用例 | 数据 | 1 线程 | 8 线程 | 峰值内存（1 / 8 线程） |
 |---|---|---|---|---|

@@ -1,0 +1,160 @@
+//! 种子：bwt.c 的 SMEM 搜索和 bwamem.c 的 mem_collect_intv。
+
+use crate::fmindex::{FmIndex, Intv};
+use crate::ksort;
+use crate::opts::MemOpt;
+
+/// 反复使用的内存，每个线程一份；结果在 `mem` 里
+pub struct SeedBuf {
+    pub mem: Vec<Intv>,
+    found: Vec<Intv>,
+    prev: Vec<Intv>,
+    curr: Vec<Intv>,
+}
+
+impl SeedBuf {
+    pub fn new() -> SeedBuf {
+        SeedBuf { mem: Vec::new(), found: Vec::new(), prev: Vec::new(), curr: Vec::new() }
+    }
+}
+
+/// bwt_smem1：经过位置 x 的所有 SMEM，放进 `found`；返回下一次该从哪里开始
+fn smem(fm: &FmIndex, seq: &[u8], x: usize, min_intv: u64, buf: &mut SeedBuf) -> usize {
+    let (found, prev, curr) = (&mut buf.found, &mut buf.prev, &mut buf.curr);
+    found.clear();
+    if seq[x] > 3 {
+        return x + 1;
+    }
+    let min_intv = min_intv.max(1);
+    let mut ik = fm.set_intv(seq[x]);
+    ik.info = x as u64 + 1;
+
+    // 向前延伸，记下区间大小变化处
+    curr.clear();
+    let mut i = x + 1;
+    while i < seq.len() {
+        if seq[i] < 4 {
+            let ok = fm.extend::<false>(&ik, 3 - seq[i] as usize);
+            if ok.x[2] != ik.x[2] {
+                curr.push(ik);
+                if ok.x[2] < min_intv {
+                    break;
+                }
+            }
+            ik = ok;
+            ik.info = i as u64 + 1;
+        } else {
+            curr.push(ik);
+            break;
+        }
+        i += 1;
+    }
+    if i == seq.len() {
+        curr.push(ik);
+    }
+    curr.reverse(); // 先处理较长的匹配
+    let next = curr[0].info as usize;
+    std::mem::swap(prev, curr);
+
+    // 向后延伸，延伸不下去的就是 SMEM
+    let mut i = x as i64 - 1;
+    while i >= -1 {
+        let c = if i < 0 || seq[i as usize] > 3 { None } else { Some(seq[i as usize] as usize) };
+        curr.clear();
+        for p in prev.iter() {
+            let ok = match c {
+                Some(c) => fm.extend::<true>(p, c),
+                None => Intv::default(),
+            };
+            if ok.x[2] < min_intv {
+                if curr.is_empty() && (found.is_empty() || ((i + 1) as u64) < found[found.len() - 1].info >> 32) {
+                    let mut hit = *p;
+                    hit.info |= ((i + 1) as u64) << 32;
+                    found.push(hit);
+                }
+            } else if curr.is_empty() || ok.x[2] != curr[curr.len() - 1].x[2] {
+                let mut longer = ok;
+                longer.info = p.info;
+                curr.push(longer);
+            }
+        }
+        if curr.is_empty() {
+            break;
+        }
+        std::mem::swap(prev, curr);
+        i -= 1;
+    }
+    found.reverse();
+    next
+}
+
+/// bwt_seed_strategy1：从 x 起第一个足够长又足够稀有的匹配
+fn seed_forward(fm: &FmIndex, seq: &[u8], x: usize, min_len: i32, max_intv: u64, out: &mut Vec<Intv>) -> usize {
+    if seq[x] > 3 {
+        return x + 1;
+    }
+    let mut ik = fm.set_intv(seq[x]);
+    for i in x + 1..seq.len() {
+        if seq[i] > 3 {
+            return i + 1;
+        }
+        ik = fm.extend::<false>(&ik, 3 - seq[i] as usize);
+        if ik.x[2] < max_intv && (i - x) as i64 >= min_len as i64 {
+            if ik.x[2] > 0 {
+                ik.info = (x as u64) << 32 | (i as u64 + 1);
+                out.push(ik);
+            }
+            return i + 1;
+        }
+    }
+    seq.len()
+}
+
+/// mem_collect_intv：三轮找种子，按查询坐标排序
+pub fn collect(opt: &MemOpt, fm: &FmIndex, seq: &[u8], buf: &mut SeedBuf) {
+    let min_len = opt.min_seed_len;
+    let split_len = ((min_len as f32 * opt.split_factor) as f64 + 0.499) as i32;
+    buf.mem.clear();
+
+    // 第一轮：所有 SMEM
+    let mut x = 0;
+    while x < seq.len() {
+        if seq[x] < 4 {
+            x = smem(fm, seq, x, 1, buf);
+            for p in buf.found.iter() {
+                if p.qend() - p.qbeg() >= min_len {
+                    buf.mem.push(*p);
+                }
+            }
+        } else {
+            x += 1;
+        }
+    }
+    // 第二轮：在长而稀有的 SMEM 中间再找
+    for k in 0..buf.mem.len() {
+        let p = buf.mem[k];
+        let (start, end) = (p.qbeg(), p.qend());
+        if end - start < split_len || p.x[2] > opt.split_width as i64 as u64 {
+            continue;
+        }
+        smem(fm, seq, ((start + end) >> 1) as usize, p.x[2] + 1, buf);
+        for p in buf.found.iter() {
+            if (p.qend() - p.qbeg()) as u64 >= min_len as i64 as u64 {
+                buf.mem.push(*p);
+            }
+        }
+    }
+    // 第三轮：类似 LAST 的变长种子
+    if opt.max_mem_intv > 0 {
+        let max_intv = opt.max_mem_intv as i32 as i64 as u64;
+        let mut x = 0;
+        while x < seq.len() {
+            if seq[x] < 4 {
+                x = seed_forward(fm, seq, x, min_len, max_intv, &mut buf.mem);
+            } else {
+                x += 1;
+            }
+        }
+    }
+    ksort::introsort(&mut buf.mem, |a, b| a.info < b.info);
+}

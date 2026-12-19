@@ -1,0 +1,210 @@
+//! ksw_extend2 的向量版本。结果的每个字段都与 `ksw::extend_scalar` 相同。
+//!
+//! 一行之内没有真正的串行依赖：M 和 E 只来自上一行，F(j+1) = max(F(j) - e_ins, M(j) - oe_ins, 0)
+//! 只依赖本行的 M。所以每行分两趟：先逐车道算出 max(M,E)、新的 E 和 M - oe_ins，
+//! 再对后者求带衰减的前缀最大值得到 F，合成 H。行与行之间的控制流与标量版完全一样。
+//!
+//! 这个文件是普通 Rattle（.rt），在 --unproved 构建里没有溢出和越界检查，
+//! 所以调用者要保证 `fits`，并且各缓冲区在末尾留有 PAD 个格子。
+
+use std::simd::prelude::*;
+
+/// 整块读写会越过行尾，缓冲区末尾要多留这么多
+pub const PAD: usize = 40;
+
+/// 延伸的参数，都是非负数
+#[derive(Clone, Copy, Drop)]
+pub struct Costs {
+    pub oe_del: i32,
+    pub e_del: i32,
+    pub oe_ins: i32,
+    pub e_ins: i32,
+    pub zdrop: i32,
+}
+
+/// 依次为 score、qle、tle、gtle、gscore、max_off，含义同 ksw::Extension
+pub type Answer = [i32; 6];
+
+macro_rules! kernel {
+    ($name:ident $T:ident $U:ident $WIDE:literal $HALF:literal
+     $up1:tt $up2:tt $last:tt $join:tt $ramp:tt $mask:tt $widen:ident $steps:ident) => {
+        /// `h`、`e` 是第一行，长为查询长度 + 1 + PAD；`a`、`t` 是同样长的草稿
+        pub fn $name(
+            h: &mut [$T], e: &mut [$T], a: &mut [$T], t: &mut [$T],
+            query: &[u8], target: &[u8], mat: &[i8], costs: Costs, w: i32, h0: i32,
+        ) -> Answer {
+            let qlen = query.len() as i32;
+            let (h, e, a, t) = (h.as_mut_ptr(), e.as_mut_ptr(), a.as_mut_ptr(), t.as_mut_ptr());
+            let q = query.as_ptr();
+            let zero = Simd::<$T, $WIDE>::splat(0);
+            let none = Simd::<$T, $HALF>::splat(0);
+            let oe_del = Simd::<$T, $WIDE>::splat(costs.oe_del as $T);
+            let oe_ins = Simd::<$T, $WIDE>::splat(costs.oe_ins as $T);
+            let e_del = Simd::<$T, $WIDE>::splat(costs.e_del as $T);
+            let e_ins = costs.e_ins as $U;
+            let by1 = Simd::<$U, $HALF>::splat(e_ins);
+            let by2 = Simd::<$U, $HALF>::splat(e_ins.wrapping_mul(2));
+            let by4 = Simd::<$U, $HALF>::splat(e_ins.wrapping_mul(4));
+            let ramp = Simd::<$U, $HALF>::from_array($ramp) * by1;
+            let masks: [$T; 2 * $HALF] = $mask;
+
+            let (mut max, mut max_i, mut max_j, mut max_ie, mut gscore, mut max_off) =
+                (h0, -1i32, -1i32, -1i32, -1i32, 0i32);
+            let (mut beg, mut end) = (0i32, qlen);
+            let mut i = 0i32;
+            while i < target.len() as i32 {
+                let base = unsafe { *target.as_ptr().add(i as usize) } as usize;
+                if beg < i - w { beg = i - w; }
+                if end > i + w + 1 { end = i + w + 1; }
+                if end > qlen { end = qlen; }
+                let mut h1 = 0i32;
+                if beg == 0 {
+                    h1 = h0 - (costs.oe_del + costs.e_del * i);
+                    if h1 < 0 { h1 = 0; }
+                }
+                let mut m = 0i32;
+                if beg < end {
+                    let n = (end - beg) as usize;
+                    let b = beg as usize;
+                    // 行尾之后的格子留着旧值，以后的行可能读到；整块写入会盖掉它们，先存下来
+                    let after = end as usize + 1;
+                    let old_h = unsafe { (h.add(after) as *const Simd<$T, $WIDE>).read_unaligned() };
+                    let old_e = unsafe { (e.add(after) as *const Simd<$T, $WIDE>).read_unaligned() };
+                    let row = unsafe { (mat.as_ptr().add(base * 5) as *const Simd<u8, 8>).read_unaligned() };
+                    let row = simd_swizzle!(row, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+                    let mut k = 0usize;
+                    while k < n {
+                        unsafe {
+                            let s = $widen!(q.add(b + k), row);
+                            let up = (h.add(b + k) as *const Simd<$T, $WIDE>).read_unaligned();
+                            let gap = (e.add(b + k) as *const Simd<$T, $WIDE>).read_unaligned();
+                            // M 与 H 分开；H 为 0 的格子不能再往下延伸
+                            let m = up.simd_eq(zero).select(zero, up + s);
+                            (a.add(k) as *mut Simd<$T, $WIDE>).write_unaligned(m.simd_max(gap));
+                            (t.add(k) as *mut Simd<$T, $WIDE>).write_unaligned((m - oe_ins).simd_max(zero));
+                            let gap = (gap - e_del).simd_max(m - oe_del).simd_max(zero);
+                            (e.add(b + k) as *mut Simd<$T, $WIDE>).write_unaligned(gap);
+                        }
+                        k += $WIDE;
+                    }
+                    unsafe { *h.add(b) = h1 as $T; }
+                    let mut high = none;
+                    // prev 的最后一个车道是本块第一个格子的 F
+                    let mut prev = none;
+                    k = 0;
+                    while k < n {
+                        unsafe {
+                            let x = (t.add(k) as *const Simd<$T, $HALF>).read_unaligned();
+                            let x = x.simd_max(simd_swizzle!(x, none, $up1).cast::<$U>().saturating_sub(by1).cast::<$T>());
+                            let x = x.simd_max(simd_swizzle!(x, none, $up2).cast::<$U>().saturating_sub(by2).cast::<$T>());
+                            let x = $steps!(x, none, by4);
+                            let carry = simd_swizzle!(prev, $last);
+                            let x = x.simd_max(carry.cast::<$U>().saturating_sub(ramp).cast::<$T>());
+                            let f = simd_swizzle!(prev, x, $join);
+                            prev = x;
+                            let best = (a.add(k) as *const Simd<$T, $HALF>).read_unaligned().simd_max(f);
+                            (h.add(b + k + 1) as *mut Simd<$T, $HALF>).write_unaligned(best);
+                            if k + $HALF <= n {
+                                high = high.simd_max(best);
+                            } else {
+                                let inside = (masks.as_ptr().add(k + $HALF - n) as *const Simd<$T, $HALF>).read_unaligned();
+                                high = high.simd_max(best & inside);
+                            }
+                        }
+                        k += $HALF;
+                    }
+                    m = high.reduce_max() as i32;
+                    unsafe {
+                        (h.add(after) as *mut Simd<$T, $WIDE>).write_unaligned(old_h);
+                        (e.add(after) as *mut Simd<$T, $WIDE>).write_unaligned(old_e);
+                        h1 = *h.add(end as usize) as i32;
+                    }
+                }
+                unsafe {
+                    *h.add(end as usize) = h1 as $T;
+                    *e.add(end as usize) = 0;
+                }
+                let stop = if beg > end { beg } else { end };
+                if stop == qlen && gscore <= h1 {
+                    max_ie = i;
+                    gscore = h1;
+                }
+                if m == 0 {
+                    break;
+                }
+                // 最高分所在的列（并列取最后一个）只在用得着时才找
+                if m > max || (costs.zdrop > 0 && max - m > costs.zdrop) {
+                    let mut mj = end;
+                    unsafe {
+                        let want = Simd::<$T, $HALF>::splat(m as $T);
+                        while mj - $HALF >= beg {
+                            let at = (h.add((mj - $HALF + 1) as usize) as *const Simd<$T, $HALF>).read_unaligned();
+                            if at.simd_eq(want).any() { break; }
+                            mj -= $HALF;
+                        }
+                        while *h.add(mj as usize) as i32 != m { mj -= 1; }
+                    }
+                    mj -= 1;
+                    if m > max {
+                        max = m;
+                        max_i = i;
+                        max_j = mj;
+                        let off = if mj > i { mj - i } else { i - mj };
+                        if off > max_off { max_off = off; }
+                    } else {
+                        let (di, dj) = (i - max_i, mj - max_j);
+                        let lost = if di > dj { (di - dj) * costs.e_del } else { (dj - di) * costs.e_ins };
+                        if max - m - lost > costs.zdrop {
+                            break;
+                        }
+                    }
+                }
+                // 下一行只需要算两端非零的部分
+                unsafe {
+                    let mut j = beg;
+                    while j < end && *h.add(j as usize) == 0 && *e.add(j as usize) == 0 { j += 1; }
+                    beg = j;
+                    j = end;
+                    while j >= beg && *h.add(j as usize) == 0 && *e.add(j as usize) == 0 { j -= 1; }
+                    end = if j + 2 < qlen { j + 2 } else { qlen };
+                }
+                i += 1;
+            }
+            [max, max_j + 1, max_i + 1, max_ie + 1, gscore, max_off]
+        }
+    };
+}
+
+macro_rules! scores_i16 {
+    ($at:expr, $row:ident) => {
+        $row.swizzle_dyn(($at as *const u8x16).read_unaligned()).cast::<i8>().cast::<i16>()
+    };
+}
+
+macro_rules! scores_i32 {
+    ($at:expr, $row:ident) => {{
+        let codes = ($at as *const Simd<u8, 8>).read_unaligned();
+        let codes = simd_swizzle!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+        let s = $row.swizzle_dyn(codes).cast::<i8>();
+        simd_swizzle!(s, [0, 1, 2, 3, 4, 5, 6, 7]).cast::<i32>()
+    }};
+}
+
+macro_rules! one_more {
+    ($x:ident, $none:ident, $by4:ident) => {
+        $x.simd_max(
+            simd_swizzle!($x, $none, [8, 8, 8, 8, 0, 1, 2, 3]).cast::<u16>().saturating_sub($by4).cast::<i16>(),
+        )
+    };
+}
+
+macro_rules! no_more {
+    ($x:ident, $none:ident, $by4:ident) => { $x };
+}
+
+kernel!(extend_i16 i16 u16 16 8
+    [8, 0, 1, 2, 3, 4, 5, 6] [8, 8, 0, 1, 2, 3, 4, 5] [7, 7, 7, 7, 7, 7, 7, 7] [7, 8, 9, 10, 11, 12, 13, 14]
+    [1, 2, 3, 4, 5, 6, 7, 8] [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0] scores_i16 one_more);
+kernel!(extend_i32 i32 u32 8 4
+    [4, 0, 1, 2] [4, 4, 0, 1] [3, 3, 3, 3] [3, 4, 5, 6]
+    [1, 2, 3, 4] [-1, -1, -1, -1, 0, 0, 0, 0] scores_i32 no_more);

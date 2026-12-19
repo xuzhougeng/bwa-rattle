@@ -1,0 +1,584 @@
+//! 双端：bwamem_pair.c 的插入片段估计、mate rescue、配对与输出。
+
+use crate::ksort;
+use crate::ksw::{self, Local};
+use crate::mathx::{c_int, erfc, hash_64, log};
+use crate::opts::{self, MemOpt};
+use crate::out;
+use crate::refseq::RefSeq;
+use crate::region::{self, Region};
+use crate::sam::{self, Aln, Target};
+use crate::scratch::AlignBuf;
+use crate::seqio::Read;
+
+/// mem_pestat_t：一种朝向的插入片段分布
+#[derive(Clone, Copy, Default)]
+pub struct InsertSize {
+    pub low: i32,
+    pub high: i32,
+    pub failed: bool,
+    pub avg: f64,
+    pub std: f64,
+}
+
+const MIN_RATIO: f64 = 0.8;
+const MIN_DIR_CNT: usize = 10;
+const MIN_DIR_RATIO: f64 = 0.05;
+const OUTLIER_BOUND: f64 = 2.0;
+const MAPPING_BOUND: f64 = 3.0;
+const MAX_STDDEV: f64 = 4.0;
+
+/// mem_infer_dir：两端的相对朝向（0..4 依次为 FF、FR、RF、RR）和距离
+#[inline]
+fn direction(l_pac: i64, b1: i64, b2: i64) -> (usize, i64) {
+    let same = (b1 >= l_pac) == (b2 >= l_pac);
+    let p2 = if same { b2 } else { (l_pac << 1) - 1 - b2 }; // 换到 read 1 所在的链上
+    ((if same { 0 } else { 1 }) ^ (if p2 > b1 { 0 } else { 3 }), (p2 - b1).abs())
+}
+
+/// cal_sub：与最佳命中重叠的次优得分
+fn sub_score(opt: &MemOpt, r: &[Region]) -> i32 {
+    for p in &r[1..] {
+        if region::overlaps(opt, p, &r[0]) {
+            return p.score;
+        }
+    }
+    opt.min_seed_len * opt.a
+}
+
+/// mem_pestat：从这一批的唯一配对估计插入片段分布。`regs` 里两端交错。
+pub fn estimate<'a, I: Iterator<Item = &'a [Region]>>(opt: &MemOpt, l_pac: i64, regs: &mut I) -> [InsertSize; 4] {
+    let mut pes = [InsertSize::default(); 4];
+    let mut sizes: [Vec<u64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    while let Some(r0) = regs.next() {
+        let Some(r1) = regs.next() else { break };
+        if r0.is_empty() || r1.is_empty() {
+            continue;
+        }
+        if sub_score(opt, r0) as f64 > MIN_RATIO * r0[0].score as f64
+            || sub_score(opt, r1) as f64 > MIN_RATIO * r1[0].score as f64
+            || r0[0].rid != r1[0].rid
+        {
+            continue;
+        }
+        let (dir, size) = direction(l_pac, r0[0].rb, r1[0].rb);
+        if size != 0 && size <= opt.max_ins as i64 {
+            sizes[dir].push(size as u64);
+        }
+    }
+    if out::verbose() >= 3 {
+        eprintln!(
+            "[M::mem_pestat] # candidate unique pairs for (FF, FR, RF, RR): ({}, {}, {}, {})",
+            sizes[0].len(), sizes[1].len(), sizes[2].len(), sizes[3].len()
+        );
+    }
+    const NAMES: [&str; 4] = ["FF", "FR", "RF", "RR"];
+    for d in 0..4 {
+        let r = &mut pes[d];
+        let q = &mut sizes[d];
+        if q.len() < MIN_DIR_CNT {
+            eprintln!("[M::mem_pestat] skip orientation {} as there are not enough pairs", NAMES[d]);
+            r.failed = true;
+            continue;
+        }
+        eprintln!("[M::mem_pestat] analyzing insert size distribution for orientation {}...", NAMES[d]);
+        ksort::sort_u64(q);
+        let n = q.len() as f64;
+        let p25 = q[(0.25 * n + 0.499) as usize] as i32;
+        let p50 = q[(0.50 * n + 0.499) as usize] as i32;
+        let p75 = q[(0.75 * n + 0.499) as usize] as i32;
+        let spread = (p75 - p25) as f64;
+        r.low = c_int(p25 as f64 - OUTLIER_BOUND * spread + 0.499).max(1);
+        r.high = c_int(p75 as f64 + OUTLIER_BOUND * spread + 0.499);
+        eprintln!("[M::mem_pestat] (25, 50, 75) percentile: ({p25}, {p50}, {p75})");
+        eprintln!("[M::mem_pestat] low and high boundaries for computing mean and std.dev: ({}, {})", r.low, r.high);
+        let (low, high) = (r.low as u64, r.high as u64);
+        let mut x = 0;
+        for &v in q.iter() {
+            if v >= low && v <= high {
+                r.avg += v as f64;
+                x += 1;
+            }
+        }
+        r.avg /= x as f64;
+        for &v in q.iter() {
+            if v >= low && v <= high {
+                r.std += (v as f64 - r.avg) * (v as f64 - r.avg);
+            }
+        }
+        r.std = (r.std / x as f64).sqrt();
+        eprintln!("[M::mem_pestat] mean and std.dev: ({:.2}, {:.2})", r.avg, r.std);
+        r.low = c_int(p25 as f64 - MAPPING_BOUND * spread + 0.499);
+        r.high = c_int(p75 as f64 + MAPPING_BOUND * spread + 0.499);
+        if r.low as f64 > r.avg - MAX_STDDEV * r.std {
+            r.low = c_int(r.avg - MAX_STDDEV * r.std + 0.499);
+        }
+        if (r.high as f64) < r.avg + MAX_STDDEV * r.std {
+            r.high = c_int(r.avg + MAX_STDDEV * r.std + 0.499);
+        }
+        r.low = r.low.max(1);
+        eprintln!("[M::mem_pestat] low and high boundaries for proper pairs: ({}, {})", r.low, r.high);
+    }
+    let max = sizes.iter().map(|s| s.len()).max().unwrap_or(0);
+    for d in 0..4 {
+        if !pes[d].failed && (sizes[d].len() as f64) < max as f64 * MIN_DIR_RATIO {
+            pes[d].failed = true;
+            eprintln!("[M::mem_pestat] skip orientation {}", NAMES[d]);
+        }
+    }
+    pes
+}
+
+/// 由 `a` 的位置推断出的、另一端可能所在的窗口
+struct Window {
+    rb: i64,
+    re: i64,
+    /// 另一端要不要反向互补
+    is_rev: bool,
+}
+
+/// `a` 与另一端的相对方向为 r 时的窗口。太短或跨 contig 的不用找；参考序列放在 `rseq` 里。
+fn window(
+    opt: &MemOpt,
+    refseq: &RefSeq,
+    pes: &InsertSize,
+    r: usize,
+    a: &Region,
+    l_ms: i64,
+    rseq: &mut Vec<u8>,
+) -> Option<Window> {
+    let l_pac = refseq.l_pac;
+    let is_rev = r >> 1 != r & 1;
+    let is_larger = r >> 1 == 0; // 另一端的坐标是否更大
+    let (low, high) = (pes.low as i64, pes.high as i64);
+    let (mut rb, mut re) = if is_larger { (a.rb + low, a.rb + high) } else { (a.rb - high, a.rb - low) };
+    if is_rev {
+        rb -= l_ms;
+    } else {
+        re += l_ms;
+    }
+    rb = rb.max(0);
+    re = re.min(l_pac << 1);
+    if rb >= re {
+        return None;
+    }
+    let (rb, re, rid) = refseq.fetch_seq(rb, (rb + re) >> 1, re, rseq);
+    if a.rid != rid || re - rb < opt.min_seed_len as i64 {
+        return None;
+    }
+    Some(Window { rb, re, is_rev })
+}
+
+/// 哪些方向上已经有与 `a` 距离合适的比对，或者不必考虑
+fn settled(l_pac: i64, pes: &[InsertSize; 4], a: &Region, ma: &[Region]) -> [bool; 4] {
+    let mut skip = [false; 4];
+    for r in 0..4 {
+        skip[r] = pes[r].failed;
+    }
+    for p in ma.iter() {
+        let (r, dist) = direction(l_pac, a.rb, p.rb);
+        if dist >= pes[r].low as i64 && dist <= pes[r].high as i64 {
+            skip[r] = true;
+        }
+    }
+    skip
+}
+
+/// 对 `from` 里的每个区域做 mem_matesw：推断另一端 `ms` 应在哪里，用局部比对去找，结果并入 `ma`。
+///
+/// 每找到一个都可能让后面的不必再找，所以本来要一个个做。这里先假定都要找，
+/// 一次比对完所有窗口（成对计算更快），再按原来的次序取用；用不上的结果就丢掉。
+fn rescue(
+    opt: &MemOpt,
+    refseq: &RefSeq,
+    pes: &[InsertSize; 4],
+    from: &[Region],
+    ms: &[u8],
+    ma: &mut Vec<Region>,
+    buf: &mut AlignBuf,
+) {
+    let l_pac = refseq.l_pac;
+    let l_ms = ms.len() as i32;
+    let narrow = l_ms * opt.a < 250;
+    let min_sub = (opt.min_seed_len * opt.a) & 0xffff;
+    let mut reversed: Vec<u8> = Vec::new();
+    // ready[i][r]：第 i 个区域、方向 r 的窗口和比对结果；外层 None 表示没有预先算
+    let mut ready: Vec<[Option<Option<(Window, Local)>>; 4]> = Vec::new();
+    let mut pool: Vec<u8> = Vec::new();
+    let mut tasks: Vec<(usize, usize, Window, usize)> = Vec::new();
+    for (i, a) in from.iter().enumerate() {
+        let skip = settled(l_pac, pes, a, ma);
+        let mut row = [None, None, None, None];
+        for r in 0..4 {
+            if skip[r] {
+                continue;
+            }
+            match window(opt, refseq, &pes[r], r, a, l_ms as i64, &mut buf.rseq) {
+                Some(w) => {
+                    tasks.push((i, r, w, pool.len()));
+                    pool.extend_from_slice(&buf.rseq);
+                }
+                None => row[r] = Some(None),
+            }
+        }
+        ready.push(row);
+    }
+    let mut out = Vec::new();
+    for is_rev in [false, true] {
+        let now: Vec<&(usize, usize, Window, usize)> = tasks.iter().filter(|t| t.2.is_rev == is_rev).collect();
+        if now.is_empty() {
+            continue;
+        }
+        if is_rev {
+            reversed = reverse_complement(ms);
+        }
+        let targets: Vec<&[u8]> = now.iter().map(|t| &pool[t.3..t.3 + (t.2.re - t.2.rb) as usize]).collect();
+        let query = if is_rev { &reversed[..] } else { ms };
+        ksw::align_many(&mut buf.ksw, opt, query, &targets, narrow, Some(min_sub), &mut out);
+        for (t, aln) in now.iter().zip(&out) {
+            let w = Window { rb: t.2.rb, re: t.2.re, is_rev };
+            ready[t.0][t.1] = Some(Some((w, *aln)));
+        }
+    }
+
+    for (a, row) in from.iter().zip(ready.iter_mut()) {
+        let skip = settled(l_pac, pes, a, ma);
+        let mut found = 0;
+        for r in 0..4 {
+            if skip[r] {
+                continue;
+            }
+            let result = match row[r].take() {
+                Some(result) => result,
+                // 去重把原来挡住它的比对合并掉了，现在补算
+                None => window(opt, refseq, &pes[r], r, a, l_ms as i64, &mut buf.rseq).map(|w| {
+                    if w.is_rev {
+                        reversed = reverse_complement(ms);
+                    }
+                    let query = if w.is_rev { &reversed[..] } else { ms };
+                    ksw::align_many(&mut buf.ksw, opt, query, &[&buf.rseq], narrow, Some(min_sub), &mut out);
+                    (w, out[0])
+                }),
+            };
+            if let Some((w, aln)) = result {
+                if aln.score >= opt.min_seed_len && aln.qb >= 0 {
+                    let mut b = Region::default();
+                    b.rid = a.rid;
+                    b.is_alt = a.is_alt;
+                    let (tb, te) = (w.rb + aln.tb as i64, w.rb + aln.te as i64 + 1);
+                    if w.is_rev {
+                        (b.qb, b.qe) = (l_ms - (aln.qe + 1), l_ms - aln.qb);
+                        (b.rb, b.re) = ((l_pac << 1) - te, (l_pac << 1) - tb);
+                    } else {
+                        (b.qb, b.qe) = (aln.qb, aln.qe + 1);
+                        (b.rb, b.re) = (tb, te);
+                    }
+                    b.score = aln.score;
+                    b.csub = aln.score2;
+                    b.secondary = -1;
+                    b.seedcov = ((b.re - b.rb).min((b.qe - b.qb) as i64) >> 1) as i32;
+                    let at = ma.iter().position(|p| p.score < b.score).unwrap_or(ma.len());
+                    ma.insert(at, b);
+                }
+                found += 1;
+            }
+            if found > 0 {
+                region::dedup(opt, None, ma);
+            }
+        }
+    }
+}
+
+fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+    seq.iter().rev().map(|&c| if c < 4 { 3 - c } else { 4 }).collect()
+}
+
+/// 找到的最佳配对
+struct Pairing {
+    score: i32,
+    sub: i32,
+    n_sub: i32,
+    /// 两端各自选中的区域
+    z: [usize; 2],
+}
+
+/// mem_pair：在非 ALT 的区域里找得分最高的配对
+fn pair(
+    opt: &MemOpt,
+    refseq: &RefSeq,
+    pes: &[InsertSize; 4],
+    a: &[&mut Vec<Region>; 2],
+    n_pri: [usize; 2],
+    id: i32,
+) -> Option<Pairing> {
+    let l_pac = refseq.l_pac;
+    let mut v: Vec<(u64, u64)> = Vec::new();
+    for r in 0..2 {
+        for (i, e) in a[r][..n_pri[r]].iter().enumerate() {
+            let is_rev = e.rb >= l_pac;
+            let pos = if is_rev { (l_pac << 1) - 1 - e.rb } else { e.rb } - refseq.contigs[e.rid as usize].offset;
+            v.push((
+                (e.rid as u64) << 32 | pos as u64,
+                (e.score as u64) << 32 | (i as u64) << 2 | (is_rev as u64) << 1 | r as u64,
+            ));
+        }
+    }
+    ksort::sort_pairs(&mut v);
+
+    let mut u: Vec<(u64, u64)> = Vec::new();
+    let mut last = [-1i64; 4]; // 每种（链，端）最近一次出现的位置
+    for i in 0..v.len() {
+        for r in 0..2u64 {
+            let dir = (r << 1 | (v[i].1 >> 1 & 1)) as usize;
+            if pes[dir].failed {
+                continue;
+            }
+            let which = r << 1 | ((v[i].1 & 1) ^ 1);
+            let mut k = last[which as usize];
+            while k >= 0 {
+                let vk = v[k as usize];
+                if vk.1 & 3 == which {
+                    let dist = v[i].0.wrapping_sub(vk.0) as i64;
+                    if dist > pes[dir].high as i64 {
+                        break;
+                    }
+                    if dist >= pes[dir].low as i64 {
+                        let ns = (dist as f64 - pes[dir].avg) / pes[dir].std;
+                        // .721 = 1/log(4)
+                        let q = c_int(
+                            ((v[i].1 >> 32) + (vk.1 >> 32)) as f64
+                                + 0.721 * log(2.0 * erfc(ns.abs() * std::f64::consts::FRAC_1_SQRT_2)) * opt.a as f64
+                                + 0.499,
+                        )
+                        .max(0);
+                        let y = (k as u64) << 32 | i as u64;
+                        let salt = (id << 8) as i64 as u64;
+                        u.push(((q as u64) << 32 | (hash_64(y ^ salt) & 0xffffffff), y));
+                    }
+                }
+                k -= 1;
+            }
+        }
+        last[(v[i].1 & 3) as usize] = i as i64;
+    }
+    if u.is_empty() {
+        return None;
+    }
+    ksort::sort_pairs(&mut u);
+    let near = (opt.a + opt.b).max(opt.o_del + opt.e_del).max(opt.o_ins + opt.e_ins);
+    let top = u[u.len() - 1];
+    let mut z = [0; 2];
+    for at in [top.1 >> 32, top.1 & 0xffffffff] {
+        let y = v[at as usize].1;
+        z[(y & 1) as usize] = (y as u32 >> 2) as usize;
+    }
+    let (mut sub, mut n_sub) = (0, 0);
+    if u.len() > 1 {
+        sub = (u[u.len() - 2].0 >> 32) as i32;
+        for p in &u[..u.len() - 1] {
+            if sub - ((p.0 >> 32) as i32) <= near {
+                n_sub += 1;
+            }
+        }
+    }
+    Some(Pairing { score: (top.0 >> 32) as i32, sub, n_sub, z })
+}
+
+fn raw_mapq(diff: i32, a: i32) -> i32 {
+    c_int(6.02 * diff as f64 / a as f64 + 0.499)
+}
+
+/// mem_sam_pe：处理一对 read，写出两端的 SAM
+pub fn finish_pair(
+    t: &Target,
+    pes: &[InsertSize; 4],
+    id: u64,
+    s: [&Read; 2],
+    mut a: [&mut Vec<Region>; 2],
+    sam: [&mut Vec<u8>; 2],
+    buf: &mut AlignBuf,
+) {
+    let (opt, refseq) = (t.opt, t.refseq);
+    if !opt.has(opts::F_NO_RESCUE) {
+        let mut good: [Vec<Region>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..2 {
+            for p in a[i].iter() {
+                if p.score >= a[i][0].score - opt.pen_unpaired {
+                    good[i].push(*p);
+                }
+            }
+        }
+        for i in 0..2 {
+            let n = good[i].len().min(opt.max_matesw.max(0) as usize);
+            rescue(opt, refseq, pes, &good[i][..n], &s[1 - i].seq, &mut *a[1 - i], buf);
+        }
+    }
+    let mut n_pri = [0; 2];
+    for i in 0..2 {
+        n_pri[i] = region::mark_primary(opt, &mut a[i][..], (id << 1 | i as u64) as i64);
+    }
+    if opt.has(opts::F_PRIMARY5) {
+        for i in 0..2 {
+            region::reorder_primary5(opt, &mut a[i][..]);
+        }
+    }
+    let [sam0, sam1] = sam;
+    if !paired(t, pes, id, s, &mut a, n_pri, &mut *sam0, &mut *sam1, buf) {
+        unpaired(t, pes, s, &a, n_pri, sam0, sam1, buf);
+    }
+    if s[0].name != s[1].name {
+        out::fatal(&format!(
+            "[mem_sam_pe] paired reads have different names: \"{}\", \"{}\"\n",
+            String::from_utf8_lossy(&s[0].name),
+            String::from_utf8_lossy(&s[1].name)
+        ));
+    }
+}
+
+/// 两端能配成一对时输出并返回 true
+fn paired(
+    t: &Target,
+    pes: &[InsertSize; 4],
+    id: u64,
+    s: [&Read; 2],
+    a: &mut [&mut Vec<Region>; 2],
+    n_pri: [usize; 2],
+    sam0: &mut Vec<u8>,
+    sam1: &mut Vec<u8>,
+    buf: &mut AlignBuf,
+) -> bool {
+    let (opt, refseq) = (t.opt, t.refseq);
+    if opt.has(opts::F_NOPAIRING) || n_pri[0] == 0 || n_pri[1] == 0 {
+        return false;
+    }
+    let Some(best) = pair(opt, refseq, pes, a, n_pri, id as i32) else { return false };
+    if best.score <= 0 {
+        return false;
+    }
+    // 有一端分成多段时不配对
+    for i in 0..2 {
+        for p in &a[i][1..n_pri[i]] {
+            if p.secondary < 0 && p.score >= opt.min_out_score {
+                return false;
+            }
+        }
+    }
+    let mut z = best.z;
+    let mut extra_flag = 1;
+    let score_un = a[0][0].score + a[1][0].score - opt.pen_unpaired;
+    let sub = best.sub.max(score_un);
+    let mut q_pe = raw_mapq(best.score - sub, opt.a);
+    if best.n_sub > 0 {
+        q_pe -= c_int(4.343 * log((best.n_sub + 1) as f64) + 0.499);
+    }
+    q_pe = q_pe.max(0).min(60);
+    q_pe = c_int(q_pe as f64 * (1.0 - 0.5 * (a[0][0].frac_rep + a[1][0].frac_rep) as f64) + 0.499);
+    let mut q_se = [0; 2];
+    if best.score > score_un {
+        for i in 0..2 {
+            let c = &mut a[i][z[i]];
+            let (parent, score, csub) = (c.secondary, c.score, c.csub);
+            if parent >= 0 {
+                let sub = a[i][parent as usize].score;
+                let c = &mut a[i][z[i]];
+                c.sub = sub;
+                c.secondary = -2;
+            }
+            let q = region::mapq_se(opt, &a[i][z[i]]);
+            let q = if q > q_pe { q } else { q_pe.min(q + 40) };
+            // 不超过串联重复的得分所允许的
+            q_se[i] = q.min(raw_mapq(score - csub, opt.a));
+        }
+        extra_flag |= 2;
+    } else {
+        z = [0, 0];
+        for i in 0..2 {
+            q_se[i] = region::mapq_se(opt, &a[i][0]);
+        }
+    }
+    // 选中的是次要比对时，主次对调
+    for i in 0..2 {
+        let k = a[i][z[i]].secondary_all;
+        if k >= 0 && (k as usize) < n_pri[i] {
+            assert!(a[i][k as usize].secondary_all < 0);
+            for (j, p) in a[i].iter_mut().enumerate() {
+                if p.secondary_all == k || j == k as usize {
+                    p.secondary_all = z[i] as i32;
+                }
+            }
+            a[i][z[i]].secondary_all = -1;
+        }
+    }
+    let mut xa = [Vec::new(), Vec::new()];
+    if !opt.has(opts::F_ALL) {
+        for i in 0..2 {
+            xa[i] = sam::alternatives(t, a[i], &s[i].seq, buf);
+        }
+    }
+    let mut list: [Vec<Aln>; 2] = [Vec::new(), Vec::new()];
+    for i in 0..2 {
+        let flag = 0x40 << i | extra_flag;
+        let mut h = sam::to_aln(t, &s[i].seq, Some(&a[i][z[i]]), buf);
+        h.mapq = q_se[i] as u8;
+        h.flag |= flag;
+        if z[i] < xa[i].len() {
+            h.xa = std::mem::take(&mut xa[i][z[i]]);
+        }
+        list[i].push(h);
+        if n_pri[i] < a[i].len() {
+            // 还有 ALT 命中
+            let p = &a[i][n_pri[i]];
+            if p.score < opt.min_out_score || p.secondary >= 0 || !p.is_alt {
+                continue;
+            }
+            let mut g = sam::to_aln(t, &s[i].seq, Some(p), buf);
+            g.flag |= 0x800 | flag;
+            if n_pri[i] < xa[i].len() {
+                g.xa = std::mem::take(&mut xa[i][n_pri[i]]);
+            }
+            list[i].push(g);
+        }
+    }
+    for k in 0..list[0].len() {
+        sam::write_record(t, sam0, s[0], &list[0], k, Some(&list[1][0]));
+    }
+    for k in 0..list[1].len() {
+        sam::write_record(t, sam1, s[1], &list[1], k, Some(&list[0][0]));
+    }
+    true
+}
+
+fn unpaired(
+    t: &Target,
+    pes: &[InsertSize; 4],
+    s: [&Read; 2],
+    a: &[&mut Vec<Region>; 2],
+    n_pri: [usize; 2],
+    sam0: &mut Vec<u8>,
+    sam1: &mut Vec<u8>,
+    buf: &mut AlignBuf,
+) {
+    let opt = t.opt;
+    let mut h = [Aln::default(), Aln::default()];
+    for i in 0..2 {
+        let r = &a[i][..];
+        let mut which = None;
+        if !r.is_empty() {
+            if r[0].score >= opt.min_out_score {
+                which = Some(&r[0]);
+            } else if n_pri[i] < r.len() && r[n_pri[i]].score >= opt.min_out_score {
+                which = Some(&r[n_pri[i]]);
+            }
+        }
+        h[i] = sam::to_aln(t, &s[i].seq, which, buf);
+    }
+    let mut extra_flag = 1;
+    if !opt.has(opts::F_NOPAIRING) && h[0].rid == h[1].rid && h[0].rid >= 0 {
+        let (d, dist) = direction(t.refseq.l_pac, a[0][0].rb, a[1][0].rb);
+        if !pes[d].failed && dist >= pes[d].low as i64 && dist <= pes[d].high as i64 {
+            extra_flag |= 2;
+        }
+    }
+    sam::write_read(t, sam0, s[0], a[0], 0x41 | extra_flag, Some(&h[1]), buf);
+    sam::write_read(t, sam1, s[1], a[1], 0x81 | extra_flag, Some(&h[0]), buf);
+}

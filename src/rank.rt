@@ -1,0 +1,182 @@
+//! BWT 上的计数查询，是种子搜索和后缀数组查询的内核。
+//!
+//! 每 64 个碱基一块，32 字节，所以一次查询只碰一条缓存线：
+//!   ge    块之前编码 ≥1、≥2、≥3 的碱基各有多少（第 0 项不用）
+//!   hi、lo 各碱基编码的高位与低位，第一个碱基在最高位
+//! 存“大于等于”而不是每种碱基各存一个数，是因为 bwt_extend 既要碱基 c 的个数，
+//! 又要比 c 大的所有碱基的个数，这样两者都只用相邻的两个数。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查；`as` 只能用在值不变的转换上。下标由 BWT 的性质保证在范围内。
+
+#[derive(Clone, Copy, Drop)]
+pub struct Block {
+    pub ge: [u32; 4],
+    pub hi: u64,
+    pub lo: u64,
+}
+
+#[derive(Drop)]
+pub struct Rank {
+    pub blocks: Vec<Block>,
+    /// 每 2^region 个碱基一个分区，记着分区起点处的累计数；`ge` 是相对它的差。
+    /// region 平时是 32，只有对拍时才用小的
+    pub high: Vec<[u64; 4]>,
+    pub region: u32,
+    pub primary: u64,
+    pub l2: [u64; 5],
+}
+
+
+/// 双字里每隔一位取一位，紧排到低 32 位
+#[inline(always)]
+fn squeeze(x: u64) -> u64 {
+    let x = x & 0x5555555555555555;
+    let x = (x | x >> 1) & 0x3333333333333333;
+    let x = (x | x >> 2) & 0x0f0f0f0f0f0f0f0f;
+    let x = (x | x >> 4) & 0x00ff00ff00ff00ff;
+    let x = (x | x >> 8) & 0x0000ffff0000ffff;
+    (x | x >> 16) & 0x00000000ffffffff
+}
+
+impl Rank {
+    /// 追加 .bwt 里的块（每块 8 个字：4 个累计数，128 个碱基）。`count` 是到目前为止的 ≥1、≥2、≥3 的个数。
+    pub fn append(&mut self, words: &[u64], count: &mut [u64; 4]) {
+        let mut at = 0;
+        while at + 8 <= words.len() {
+            let mut half = 0;
+            while half < 2 {
+                if self.blocks.len() & ((1usize << (self.region - 6)) - 1) == 0 {
+                    self.high.push([0, count[1], count[2], count[3]]);
+                }
+                let from = self.high[self.high.len() - 1];
+                let x = words[at + 4 + half * 2].rotate_left(32);
+                let y = words[at + 5 + half * 2].rotate_left(32);
+                let hi = squeeze(x >> 1) << 32 | squeeze(y >> 1);
+                let lo = squeeze(x) << 32 | squeeze(y);
+                let mut ge = [0u32; 4];
+                let mut c = 1;
+                while c < 4 {
+                    ge[c] = (count[c] - from[c]) as u32;
+                    c += 1;
+                }
+                self.blocks.push(Block { ge, hi, lo });
+                count[1] += (hi | lo).count_ones() as u64;
+                count[2] += hi.count_ones() as u64;
+                count[3] += (hi & lo).count_ones() as u64;
+                half += 1;
+            }
+            at += 8;
+        }
+    }
+
+    /// 前 k+1 行中编码 ≥0、≥1、≥2、≥3、≥4 的碱基数
+    #[inline(always)]
+    fn at_least(&self, k: u64) -> [u64; 5] {
+        let k = k - (k >= self.primary) as u64;
+        unsafe {
+            let b = &*self.blocks.as_ptr().add((k >> 6) as usize);
+            let valid = !(u64::MAX >> 1 >> (k & 63));
+            let (hi, lo) = (b.hi & valid, b.lo & valid);
+            let mut n = [
+                k + 1,
+                b.ge[1] as u64 + (hi | lo).count_ones() as u64,
+                b.ge[2] as u64 + hi.count_ones() as u64,
+                b.ge[3] as u64 + (hi & lo).count_ones() as u64,
+                0,
+            ];
+            if self.high.len() > 1 {
+                let from = &*self.high.as_ptr().add((k >> self.region) as usize);
+                n[1] += from[1];
+                n[2] += from[2];
+                n[3] += from[3];
+            }
+            n
+        }
+    }
+
+    /// bwt_extend 中碱基 c 的那一项。`x` 是沿延伸方向的起点、另一方向的起点和大小，返回同样次序。
+    #[inline(always)]
+    pub fn extend(&self, x: [u64; 3], c: usize) -> [u64; 3] {
+        let [start, other, size] = x;
+        let last = start - 1 + size;
+        let tk = self.at_least(start - 1);
+        let tl = self.at_least(last);
+        unsafe {
+            let (k0, k1) = (*tk.as_ptr().add(c), *tk.as_ptr().add(c + 1));
+            let (l0, l1) = (*tl.as_ptr().add(c), *tl.as_ptr().add(c + 1));
+            let crosses = (start <= self.primary) & (last >= self.primary);
+            [
+                *self.l2.as_ptr().add(c) + 1 + (k0 - k1),
+                other + crosses as u64 + (l1 - k1),
+                (l0 - l1) - (k0 - k1),
+            ]
+        }
+    }
+
+    /// bwt_invPsi：后缀数组里第 k 行的后缀往前一个碱基所在的行
+    #[inline(always)]
+    fn back(&self, k: u64) -> u64 {
+        let x = k - (k > self.primary) as u64;
+        unsafe {
+            let b = &*self.blocks.as_ptr().add((x >> 6) as usize);
+            let r = x & 63;
+            let valid = !(u64::MAX >> 1 >> r);
+            // 全 1 或全 0，表示该碱基编码的高位与低位
+            let hi = (b.hi << r >> 63).wrapping_neg();
+            let lo = (b.lo << r >> 63).wrapping_neg();
+            let c = (hi & 2 | lo & 1) as usize;
+            let same = !(b.hi ^ hi) & !(b.lo ^ lo) & valid;
+            let ge = [(x & !63), b.ge[1] as u64, b.ge[2] as u64, b.ge[3] as u64, 0];
+            let mut n = *ge.as_ptr().add(c) - *ge.as_ptr().add(c + 1);
+            if self.high.len() > 1 {
+                let from = &*self.high.as_ptr().add((x >> self.region) as usize);
+                let from = [0, from[1], from[2], from[3], 0];
+                n = n + *from.as_ptr().add(c) - *from.as_ptr().add(c + 1);
+            }
+            let to = *self.l2.as_ptr().add(c) + n + same.count_ones() as u64;
+            if k == self.primary { 0 } else { to }
+        }
+    }
+
+    /// bwt_sa：把 `rows` 里的每个行号换成后缀数组的值。
+    ///
+    /// 每一步都要等一次内存，所以同时推进多个查询，让这些等待重叠。
+    pub fn locate(&self, rows: &mut [u64], sa: &[u64], sa_shift: u32) {
+        const LANES: usize = 16;
+        let mask = (1u64 << sa_shift) - 1;
+        let mut at = [0u64; LANES];
+        let mut id = [0usize; LANES];
+        let mut steps = [0u64; LANES];
+        let (mut active, mut next) = (0usize, 0usize);
+        while active < LANES && next < rows.len() {
+            at[active] = rows[next];
+            id[active] = next;
+            active += 1;
+            next += 1;
+        }
+        while active > 0 {
+            let mut i = 0;
+            while i < active {
+                let k = at[i];
+                if k & mask != 0 {
+                    at[i] = self.back(k);
+                    steps[i] += 1;
+                    i += 1;
+                    continue;
+                }
+                unsafe { *rows.as_mut_ptr().add(id[i]) = steps[i].wrapping_add(*sa.as_ptr().add((k >> sa_shift) as usize)) };
+                if next < rows.len() {
+                    at[i] = rows[next];
+                    id[i] = next;
+                    steps[i] = 0;
+                    next += 1;
+                } else {
+                    active -= 1;
+                    at[i] = at[active];
+                    id[i] = id[active];
+                    steps[i] = steps[active];
+                }
+            }
+        }
+    }
+}

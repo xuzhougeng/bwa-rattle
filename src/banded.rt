@@ -1,0 +1,147 @@
+//! ksw_global2 的向量版本，得分和回溯路径与 `ksw::global_scalar` 相同。
+//!
+//! 与 `wide` 一样每行分两趟：先由上一行算出 M、E 和 M - oe_ins，再对后者求带衰减的前缀最大值得到 F。
+//! 走不到的格子是“负无穷”。它们互相比较的结果可能与标量版不同，但回溯不会经过。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查：范围由 `ksw::global_wide` 保证，
+//! 各缓冲区在末尾留有 `wide::PAD` 个格子。
+
+use std::simd::prelude::*;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Costs {
+    pub oe_del: i32,
+    pub e_del: i32,
+    pub oe_ins: i32,
+    pub e_ins: i32,
+}
+
+macro_rules! kernel {
+    ($name:ident $T:ident $WIDE:literal $HALF:literal $INF:literal
+     $up1:tt $up2:tt $last:tt $join:tt $ramp:tt $widen:ident $steps:ident $add:ident $sub:ident) => {
+        /// `h`、`e` 是第一行；`a`、`t`、`d` 是草稿。
+        /// TRACE 时把每格的方向写进 `trace`，每行 `n_col` 个，编码同标量版。返回得分。
+        pub fn $name<const TRACE: bool>(
+            h: &mut [$T], e: &mut [$T], a: &mut [$T], t: &mut [$T], d: &mut [$T], trace: &mut [u8], n_col: usize,
+            query: &[u8], target: &[u8], mat: &[i8], costs: Costs, w: i32,
+        ) -> i32 {
+            let qlen = query.len() as i32;
+            let (h, e, a, t, d) = (h.as_mut_ptr(), e.as_mut_ptr(), a.as_mut_ptr(), t.as_mut_ptr(), d.as_mut_ptr());
+            let trace = trace.as_mut_ptr();
+            let q = query.as_ptr();
+            let oe_del = Simd::<$T, $WIDE>::splat(costs.oe_del as $T);
+            let oe_ins = Simd::<$T, $WIDE>::splat(costs.oe_ins as $T);
+            let e_del = Simd::<$T, $WIDE>::splat(costs.e_del as $T);
+            let (zero, one, four) =
+                (Simd::<$T, $WIDE>::splat(0), Simd::<$T, $WIDE>::splat(1), Simd::<$T, $WIDE>::splat(4));
+            let (none, two, longer) =
+                (Simd::<$T, $HALF>::splat(0), Simd::<$T, $HALF>::splat(2), Simd::<$T, $HALF>::splat(32));
+            let keep = Simd::<$T, $HALF>::splat(4);
+            let inf = Simd::<$T, $HALF>::splat($INF);
+            let by1 = Simd::<$T, $HALF>::splat(costs.e_ins as $T);
+            let by2 = by1 + by1;
+            let by4 = by2 + by2;
+            let ramp = Simd::<$T, $HALF>::from_array($ramp) * by1;
+
+            let mut i = 0i32;
+            while i < target.len() as i32 {
+                let base = unsafe { *target.as_ptr().add(i as usize) } as usize;
+                let beg = if i > w { i - w } else { 0 };
+                let end = if qlen - i > w + 1 { i + w + 1 } else { qlen };
+                let n = (end - beg) as usize;
+                let b = beg as usize;
+                let row = unsafe { (mat.as_ptr().add(base * 5) as *const Simd<u8, 8>).read_unaligned() };
+                let row = simd_swizzle!(row, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+                // 整块写入会越过行尾，但下一行只多用到 end 这一格，它在行末另外写好
+                let mut k = 0usize;
+                while k < n {
+                    unsafe {
+                        let s = $widen!(q.add(b + k), row);
+                        let up = (h.add(b + k) as *const Simd<$T, $WIDE>).read_unaligned();
+                        let gap = (e.add(b + k) as *const Simd<$T, $WIDE>).read_unaligned();
+                        let m = $add!(up, s);
+                        (a.add(k) as *mut Simd<$T, $WIDE>).write_unaligned(m.simd_max(gap));
+                        (t.add(k) as *mut Simd<$T, $WIDE>).write_unaligned($sub!(m, oe_ins));
+                        let open = $sub!(m, oe_del);
+                        let more = $sub!(gap, e_del);
+                        (e.add(b + k) as *mut Simd<$T, $WIDE>).write_unaligned(more.simd_max(open));
+                        if TRACE {
+                            let from = gap.simd_gt(m).select(one, zero) | more.simd_gt(open).select(four, zero);
+                            (d.add(k) as *mut Simd<$T, $WIDE>).write_unaligned(from);
+                        }
+                    }
+                    k += $WIDE;
+                }
+                unsafe { *h.add(b) = if beg == 0 { -(costs.oe_del + costs.e_del * i) as $T } else { $INF }; }
+                let z = unsafe { trace.add(if TRACE { i as usize * n_col } else { 0 }) };
+                // prev 的最后一个车道是本块第一个格子的 F
+                let mut prev = inf;
+                k = 0;
+                while k < n {
+                    unsafe {
+                        let open = (t.add(k) as *const Simd<$T, $HALF>).read_unaligned();
+                        let x = open.simd_max($sub!(simd_swizzle!(open, inf, $up1), by1));
+                        let x = x.simd_max($sub!(simd_swizzle!(x, inf, $up2), by2));
+                        let x = $steps!(x, inf, by4);
+                        let x = x.simd_max($sub!(simd_swizzle!(prev, $last), ramp));
+                        let f = simd_swizzle!(prev, x, $join);
+                        prev = x;
+                        let other = (a.add(k) as *const Simd<$T, $HALF>).read_unaligned();
+                        (h.add(b + k + 1) as *mut Simd<$T, $HALF>).write_unaligned(other.simd_max(f));
+                        if TRACE {
+                            let from = (d.add(k) as *const Simd<$T, $HALF>).read_unaligned();
+                            let from = f.simd_gt(other).select((from & keep) | two, from);
+                            let from = from | $sub!(f, by1).simd_gt(open).select(longer, none);
+                            (z.add(k) as *mut Simd<u8, $HALF>).write_unaligned(from.cast::<u8>());
+                        }
+                    }
+                    k += $HALF;
+                }
+                unsafe { *e.add(end as usize) = $INF; }
+                i += 1;
+            }
+            unsafe { *h.add(qlen as usize) as i32 }
+        }
+    };
+}
+
+macro_rules! scores_i16 {
+    ($at:expr, $row:ident) => {
+        $row.swizzle_dyn(($at as *const u8x16).read_unaligned()).cast::<i8>().cast::<i16>()
+    };
+}
+macro_rules! scores_i32 {
+    ($at:expr, $row:ident) => {{
+        let codes = ($at as *const Simd<u8, 8>).read_unaligned();
+        let codes = simd_swizzle!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+        let s = $row.swizzle_dyn(codes).cast::<i8>();
+        simd_swizzle!(s, [0, 1, 2, 3, 4, 5, 6, 7]).cast::<i32>()
+    }};
+}
+macro_rules! one_more {
+    ($x:ident, $inf:ident, $by4:ident) => {
+        $x.simd_max(simd_swizzle!($x, $inf, [8, 8, 8, 8, 0, 1, 2, 3]).saturating_sub($by4))
+    };
+}
+macro_rules! no_more {
+    ($x:ident, $inf:ident, $by4:ident) => { $x };
+}
+macro_rules! add_i16 {
+    ($a:expr, $b:expr) => { $a.saturating_add($b) };
+}
+macro_rules! sub_i16 {
+    ($a:expr, $b:expr) => { $a.saturating_sub($b) };
+}
+macro_rules! add_i32 {
+    ($a:expr, $b:expr) => { $a + $b };
+}
+macro_rules! sub_i32 {
+    ($a:expr, $b:expr) => { $a - $b };
+}
+
+kernel!(global_i16 i16 16 8 -20000
+    [8, 0, 1, 2, 3, 4, 5, 6] [8, 8, 0, 1, 2, 3, 4, 5] [7, 7, 7, 7, 7, 7, 7, 7] [7, 8, 9, 10, 11, 12, 13, 14]
+    [1, 2, 3, 4, 5, 6, 7, 8] scores_i16 one_more add_i16 sub_i16);
+kernel!(global_i32 i32 8 4 -1073741824
+    [4, 0, 1, 2] [4, 4, 0, 1] [3, 3, 3, 3] [3, 4, 5, 6]
+    [1, 2, 3, 4] scores_i32 no_more add_i32 sub_i32);

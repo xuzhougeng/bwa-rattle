@@ -1,0 +1,397 @@
+//! 条带化（striped）局部比对，ksw_u8 和 ksw_i16 的快速版，结果与 `ksw` 里照搬 C 的版本相同。
+//!
+//! 次优得分和并列时的终点取决于条带布局，所以每个目标仍按 C 的车道数（8 位 16 道、16 位 8 道）计算。
+//! 一个 256 位向量分成两半，同一条查询可以同时比两个目标；哪半先做完，就换上下一个目标。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查；`as` 也只能用在值不变的转换上。
+
+use std::simd::prelude::*;
+
+use crate::ksw::{Local, NO_LOCAL};
+
+/// 反复使用的内存
+#[derive(Drop)]
+pub struct Rows<V> {
+    /// 每对目标碱基一行：前一半车道对第一个碱基，后一半对第二个
+    profile: Vec<V>,
+    h0: Vec<V>,
+    h1: Vec<V>,
+    e: Vec<V>,
+    hmax: Vec<V>,
+    best: [Vec<u64>; 2],
+}
+
+impl<V: Drop> Rows<V> {
+    pub fn new() -> Rows<V> {
+        Rows {
+            profile: Vec::new(),
+            h0: Vec::new(),
+            h1: Vec::new(),
+            e: Vec::new(),
+            hmax: Vec::new(),
+            best: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
+/// 打分参数；`top` 是矩阵里的最高分
+#[derive(Clone, Copy, Drop)]
+pub struct Scoring<'a> {
+    pub mat: &'a [i8; 32],
+    pub top: i32,
+    pub o_del: i32,
+    pub e_del: i32,
+    pub o_ins: i32,
+    pub e_ins: i32,
+}
+
+/// 记下每段高分区的最高点，供求次优得分
+#[inline(always)]
+fn record(best: &mut Vec<u64>, score: i32, i: usize) {
+    let item = (score as u64) << 32 | i as u64;
+    let n = best.len();
+    if n > 0 {
+        let last = best[n - 1];
+        if (last & 0xffffffff) as usize + 1 == i {
+            if ((last >> 32) as i32) < score {
+                best[n - 1] = item;
+            }
+            return;
+        }
+    }
+    best.push(item);
+}
+
+macro_rules! kernel {
+    ($name:ident $T:ident $HALF:literal $BOTH:literal $LIMIT:literal
+     $shift:tt $shift2:tt $shift4:tt $far:ident $first:tt $second:tt $add:ident $sub:ident) => {
+        /// 把 `query` 与每个目标比对，结果（不含起点）写进 `out`。
+        /// `min_score` 是记录次优得分的下限；得分达到 `ends` 里对应的值时提前结束。
+        pub fn $name(
+            rows: &mut Rows<Simd<$T, $BOTH>>, s: Scoring<'_>, query: &[u8], targets: &[&[u8]],
+            min_score: i32, ends: &[i32], out: &mut [Local],
+        ) {
+            type V = Simd<$T, $BOTH>;
+            let slen = (query.len() + $HALF - 1) / $HALF;
+            if slen == 0 {
+                let mut k = 0;
+                while k < out.len() {
+                    out[k] = NO_LOCAL;
+                    k += 1;
+                }
+                return;
+            }
+            let zero = V::splat(0);
+            let mut lowest = 127i32;
+            let mut k = 0;
+            while k < 25 {
+                if (s.mat[k] as i32) < lowest { lowest = s.mat[k] as i32; }
+                k += 1;
+            }
+            // 只有 8 位版加偏移，使得分非负
+            let bias = if $LIMIT == 255 { (-lowest) as u8 as i32 } else { 0 };
+
+            // 每种目标碱基的查询谱，再两两拼起来
+            let mut single = [0 as $T; 5 * $HALF];
+            rows.profile.clear();
+            rows.profile.resize(25 * slen, zero);
+            let profile = rows.profile.as_mut_ptr();
+            let mut j = 0;
+            while j < slen {
+                let mut t = 0;
+                while t < 5 {
+                    let mut k = 0;
+                    while k < $HALF {
+                        let at = j + k * slen;
+                        let score = if at < query.len() { s.mat[t * 5 + (query[at] & 7) as usize] as i32 } else { 0 };
+                        single[t * $HALF + k] = (score + bias) as $T;
+                        k += 1;
+                    }
+                    t += 1;
+                }
+                let mut t = 0;
+                while t < 25 {
+                    unsafe {
+                        let to = profile.add(t * slen + j) as *mut Simd<$T, $HALF>;
+                        let from = single.as_ptr() as *const Simd<$T, $HALF>;
+                        to.write_unaligned(from.add(t / 5).read_unaligned());
+                        to.add(1).write_unaligned(from.add(t % 5).read_unaligned());
+                    }
+                    t += 1;
+                }
+                j += 1;
+            }
+            rows.h0.clear();
+            rows.h0.resize(slen, zero);
+            rows.h1.clear();
+            rows.h1.resize(slen, zero);
+            rows.e.clear();
+            rows.e.resize(slen, zero);
+            rows.hmax.clear();
+            rows.hmax.resize(slen, zero);
+            let mut h0 = rows.h0.as_mut_ptr();
+            let mut h1 = rows.h1.as_mut_ptr();
+            let (es, hmax) = (rows.e.as_mut_ptr(), rows.hmax.as_mut_ptr());
+            let best = &mut rows.best;
+
+            let oe_del = V::splat((s.o_del + s.e_del) as $T);
+            let e_del = V::splat(s.e_del as $T);
+            let oe_ins = V::splat((s.o_ins + s.e_ins) as $T);
+            let e_ins = V::splat(s.e_ins as $T);
+            let offset = V::splat(bias as $T);
+            // F 绕过一个、两个、四个、八个车道时的衰减
+            let lap = |n: usize| {
+                let lost = slen as i64 * n as i64 * s.e_ins as i64;
+                V::splat((if lost > $T::MAX as i64 { $T::MAX as i64 } else { lost }) as $T)
+            };
+            let (lap1, lap2, lap4, lap8) = (lap(1), lap(2), lap(4), lap(8));
+            let index = V::from_array(std::array::from_fn(|k| k as $T));
+            let in_second = index.simd_ge(V::splat($HALF));
+
+            const IDLE: usize = usize::MAX;
+            let mut job = [IDLE; 2];
+            let (mut row, mut gmax, mut te) = ([0usize; 2], [0i32; 2], [-1i32; 2]);
+            // 行最高分不超过它时，这一行什么都不用记
+            let mut bar = [0 as $T; 2];
+            let mut bars = zero;
+            let mut next = 0usize;
+            loop {
+                // 给空着的一半换上下一个目标
+                let mut k = 0;
+                while k < 2 {
+                    while job[k] == IDLE && next < targets.len() {
+                        out[next] = NO_LOCAL;
+                        if targets[next].len() > 0 {
+                            job[k] = next;
+                            (row[k], gmax[k], te[k]) = (0, 0, -1);
+                            best[k].clear();
+                            bar[k] = 0;
+                            let keep = if k == 0 { in_second } else { !in_second };
+                            let mut j = 0;
+                            while j < slen {
+                                unsafe {
+                                    *h0.add(j) = keep.select(*h0.add(j), zero);
+                                    *es.add(j) = keep.select(*es.add(j), zero);
+                                    *hmax.add(j) = keep.select(*hmax.add(j), zero);
+                                }
+                                j += 1;
+                            }
+                        } else {
+                            out[next].qe = 0;
+                        }
+                        next += 1;
+                    }
+                    if job[k] == IDLE {
+                        bar[k] = $T::MAX;
+                    }
+                    k += 1;
+                }
+                if job[0] == IDLE && job[1] == IDLE {
+                    break;
+                }
+                bars = in_second.select(V::splat(bar[1]), V::splat(bar[0]));
+
+                let mut changed = false;
+                while !changed {
+                    // 空着的一半当作比对 N，得分一直是 0
+                    let t0 = if job[0] == IDLE { 4 } else { unsafe { *targets[job[0]].as_ptr().add(row[0]) as usize } };
+                    let t1 = if job[1] == IDLE { 4 } else { unsafe { *targets[job[1]].as_ptr().add(row[1]) as usize } };
+                    let scores = unsafe { profile.add((t0 * 5 + t1) * slen) };
+                    let (mut f, mut max) = (zero, zero);
+                    let mut h = unsafe { *h0.add(slen - 1) };
+                    h = simd_swizzle!(h, zero, $shift);
+                    let mut j = 0;
+                    while j < slen {
+                        unsafe {
+                            h = $add!(h, *scores.add(j), offset);
+                            let e = *es.add(j);
+                            h = h.simd_max(e).simd_max(f);
+                            max = max.simd_max(h);
+                            *h1.add(j) = h;
+                            *es.add(j) = $sub!(e, e_del).simd_max($sub!(h, oe_del));
+                            f = $sub!(f, e_ins).simd_max($sub!(h, oe_ins));
+                            h = *h0.add(j);
+                        }
+                        j += 1;
+                    }
+                    // lazy F。C 每绕一圈把 F 移到下一车道，最多绕遍所有车道，
+                    // 直到处处 F - e_ins <= H - oe_ins。
+                    f = simd_swizzle!(f, zero, $shift);
+                    if s.o_ins > 0 {
+                        // 绕回来的 F 只会衰减，所以先在车道之间求带衰减的前缀最大值，再走一圈就够。
+                        // 停下的条件成立时，剩下的步骤不会再改变任何 H。
+                        let first = unsafe { *h1 }.simd_max(f);
+                        if !$sub!(f, e_ins).simd_le($sub!(first, oe_ins)).all() {
+                            f = f.simd_max($sub!(simd_swizzle!(f, zero, $shift), lap1));
+                            f = f.simd_max($sub!(simd_swizzle!(f, zero, $shift2), lap2));
+                            f = f.simd_max($sub!(simd_swizzle!(f, zero, $shift4), lap4));
+                            f = $far!(f, zero, lap8);
+                            let mut j = 0;
+                            while j < slen {
+                                unsafe {
+                                    h = (*h1.add(j)).simd_max(f);
+                                    *h1.add(j) = h;
+                                }
+                                f = $sub!(f, e_ins);
+                                if f.simd_le($sub!(h, oe_ins)).all() {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        } else {
+                            unsafe { *h1 = first; }
+                        }
+                    } else {
+                        // 开空位不要钱时，刚被 F 抬高的格子也满足停下的条件，只能照 C 的次序做。
+                        // 某一半停下后把它的 F 清零，其余步骤对它就没有作用
+                        let mut pass = 0;
+                        'lazy: while pass < 16 {
+                            let mut j = 0;
+                            while j < slen {
+                                unsafe {
+                                    h = (*h1.add(j)).simd_max(f);
+                                    *h1.add(j) = h;
+                                }
+                                f = $sub!(f, e_ins);
+                                let settled = f.simd_le($sub!(h, oe_ins));
+                                if settled.all() {
+                                    break 'lazy;
+                                }
+                                if (settled | in_second).all() { f = in_second.select(f, zero); }
+                                if (settled | !in_second).all() { f = in_second.select(zero, f); }
+                                j += 1;
+                            }
+                            f = simd_swizzle!(f, zero, $shift);
+                            pass += 1;
+                        }
+                    }
+
+                    if min_score <= 0 || !max.simd_max(bars).simd_eq(bars).all() {
+                        let highest = [
+                            simd_swizzle!(max, $first).reduce_max() as i32,
+                            simd_swizzle!(max, $second).reduce_max() as i32,
+                        ];
+                        let mut k = 0;
+                        while k < 2 {
+                            let imax = highest[k];
+                            if job[k] != IDLE {
+                                if imax >= min_score {
+                                    record(&mut best[k], imax, row[k]);
+                                }
+                                if imax > gmax[k] {
+                                    gmax[k] = imax;
+                                    te[k] = row[k] as i32;
+                                    let take = if k == 0 { !in_second } else { in_second };
+                                    let mut j = 0;
+                                    while j < slen {
+                                        unsafe { *hmax.add(j) = take.select(*h1.add(j), *hmax.add(j)); }
+                                        j += 1;
+                                    }
+                                    let least = if min_score - 1 < imax { min_score - 1 } else { imax };
+                                    bar[k] = (if least < 0 { 0 } else { least }) as $T;
+                                    bars = in_second.select(V::splat(bar[1]), V::splat(bar[0]));
+                                    if imax >= ends[job[k]] || ($LIMIT == 255 && imax + bias >= 255) {
+                                        row[k] = targets[job[k]].len(); // 提前结束
+                                    }
+                                }
+                            }
+                            k += 1;
+                        }
+                    }
+                    (h0, h1) = (h1, h0);
+
+                    let mut k = 0;
+                    while k < 2 {
+                        if job[k] != IDLE {
+                            row[k] += 1;
+                            if row[k] >= targets[job[k]].len() {
+                                let r = &mut out[job[k]];
+                                r.te = te[k];
+                                r.score = if $LIMIT == 255 && gmax[k] + bias >= 255 { 255 } else { gmax[k] };
+                                if !($LIMIT == 255 && r.score == 255) {
+                                    // 并列最高分取查询上最靠前的
+                                    let mut high = -1i32;
+                                    let mut j = 0;
+                                    while j < slen {
+                                        let lanes = unsafe { *hmax.add(j) }.to_array();
+                                        let mut l = 0;
+                                        while l < $HALF {
+                                            let score = lanes[k * $HALF + l] as i32;
+                                            let at = (j + l * slen) as i32;
+                                            if score > high {
+                                                high = score;
+                                                r.qe = at;
+                                            } else if score == high && at < r.qe {
+                                                r.qe = at;
+                                            }
+                                            l += 1;
+                                        }
+                                        j += 1;
+                                    }
+                                    if best[k].len() > 0 {
+                                        // 次优得分：离最优终点足够远的高分区里最高的
+                                        let near = (r.score + s.top - 1) / s.top;
+                                        let (low, high) = (r.te - near, r.te + near);
+                                        let mut b = 0;
+                                        while b < best[k].len() {
+                                            let (e, score) = ((best[k][b] & 0xffffffff) as i32, (best[k][b] >> 32) as i32);
+                                            if (e < low || e > high) && score > r.score2 {
+                                                r.score2 = score;
+                                                r.te2 = e;
+                                            }
+                                            b += 1;
+                                        }
+                                    }
+                                }
+                                job[k] = IDLE;
+                                changed = true;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+    };
+}
+
+macro_rules! add_u8 {
+    ($h:ident, $s:expr, $offset:ident) => { $h.saturating_add($s).saturating_sub($offset) };
+}
+macro_rules! sub_u8 {
+    ($a:expr, $b:ident) => { $a.saturating_sub($b) };
+}
+macro_rules! add_i16 {
+    ($h:ident, $s:expr, $offset:ident) => { $h.saturating_add($s) };
+}
+/// _mm_subs_epu16
+macro_rules! sub_i16 {
+    ($a:expr, $b:ident) => { $a.cast::<u16>().saturating_sub($b.cast::<u16>()).cast::<i16>() };
+}
+macro_rules! far_u8 {
+    ($f:ident, $zero:ident, $lap:ident) => {
+        $f.simd_max(
+            simd_swizzle!($f, $zero, [32, 32, 32, 32, 32, 32, 32, 32, 0, 1, 2, 3, 4, 5, 6, 7,
+                                      32, 32, 32, 32, 32, 32, 32, 32, 16, 17, 18, 19, 20, 21, 22, 23])
+            .saturating_sub($lap),
+        )
+    };
+}
+/// 16 位只有 8 个车道，不会绕到八个以外
+macro_rules! far_i16 {
+    ($f:ident, $zero:ident, $lap:ident) => { $f };
+}
+
+kernel!(local_u8 u8 16 32 255
+    [32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 32, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    [32, 32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 32, 32, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    [32, 32, 32, 32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32, 32, 32, 32, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+    far_u8
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] add_u8 sub_u8);
+kernel!(local_i16 i16 8 16 0
+    [16, 0, 1, 2, 3, 4, 5, 6, 16, 8, 9, 10, 11, 12, 13, 14]
+    [16, 16, 0, 1, 2, 3, 4, 5, 16, 16, 8, 9, 10, 11, 12, 13]
+    [16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 8, 9, 10, 11]
+    far_i16
+    [0, 1, 2, 3, 4, 5, 6, 7] [8, 9, 10, 11, 12, 13, 14, 15] add_i16 sub_i16);
