@@ -1,0 +1,744 @@
+//! 局部比对的侦察：数短词命中，多数时候不做动态规划就能定下得分和起止点。
+//!
+//! 只用于匹配得 a、错配扣 b、查询和目标都没有 N 的情形。取词长 K = b / a + 1。
+//! 一段没有空位的比对有 x 个匹配、y 个错配，它所在的对角线上至少有 x - (K-1)(y+1) 个词命中，所以
+//! 得分 a*x - b*y <= a*命中数 + a*(K-1)。这给出各对角线的上界；直接扫一遍对角线得到它无空位时的最高分，是下界。
+//!
+//! 带空位的比对由几条对角线上的段组成，每换一次对角线至少扣 open + extend * 距离。设它共有 n 段，走过的对角线
+//! 是 V，则总分不超过 open + (V 里各条的 W 之和) - extend * 总距离，其中 W 是在这条对角线上取若干段、每段先扣
+//! open 的最大和。V 里有两条以上，总距离不小于它们排序后首尾的距离。W 不超过 a*命中数 - hop（hop = open - a*(K-1)），
+//! 所以命中太少的对角线只会让总分更低。这个上界到不了已有的下界时，最优比对就没有空位，起止点也就都知道了；
+//! 到得了的，也只需在那几条对角线附近做动态规划。
+//!
+//! `Scout::course` 用同样的办法证明一次延伸的最优路径没有离开主对角线，或者没有走远。
+//!
+//! 思路来自 bwa-mem3（MIT 许可）对 mate rescue 的 K-mer 剪枝；推导和代码是另写的。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+type V = Simd<u8, 32>;
+
+/// 主对角线断了：H 到了 0
+const DEAD: i32 = -(1 << 28);
+
+/// 主对角线两边各要看这么多条以内时，逐条比较比用词的索引快
+const NEAR: i32 = 40;
+
+/// 窄带往主对角线两边至少各伸出这么多格，见 slim
+const BAND: i32 = 15;
+
+/// 得分参数
+#[derive(Clone, Copy)]
+pub struct Costs {
+    pub a: i32,
+    pub b: i32,
+    /// 开空位和延长空位的罚分，两个方向里较小的
+    pub open: i32,
+    pub extend: i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub score: i32,
+    pub te: i32,
+    pub qe: i32,
+    pub tb: i32,
+    pub qb: i32,
+}
+
+pub enum Verdict {
+    /// 得分低于下限
+    Below,
+    Solved(Found),
+    /// 要在 `Scout::strips` 给出的各条带里做动态规划，再与这里的结果（起点没有意义）比较：
+    /// 取得分最高的，并列时取终点行最小的，再取列最小的
+    Unsure(Found),
+}
+
+/// 有空位、得分可能够高的比对所在的一片对角线，按 i - j（目标减查询）计
+#[derive(Clone, Copy)]
+pub struct Strip {
+    low: i32,
+    high: i32,
+    /// 用到两条以上强对角线的，和只用到一条的，得分各不超过多少
+    many: i32,
+    one: i32,
+    /// 每往外走一条扣多少分；只用到一条强对角线的，去了还要回来
+    extend: i32,
+    hop: i32,
+}
+
+const NONE: i32 = -(1 << 28);
+
+impl Strip {
+    /// 得分不低于 `goal` 的比对最远走到这一片以外多少条；没有这样的比对时返回 None
+    pub fn reach(&self, goal: i32) -> Option<i32> {
+        if self.many < goal && self.one < goal {
+            return None;
+        }
+        let mut far = 0;
+        if self.many >= goal { far = (self.many - goal) / self.extend; }
+        if self.one >= goal {
+            let spare = self.one - goal;
+            far = higher(far, lower(spare / self.extend, (spare + self.hop) / (2 * self.extend)) + 1);
+        }
+        Some(far)
+    }
+
+    /// 两边各加 `far` 条
+    pub fn widened(&self, far: i32) -> (i32, i32) {
+        (self.low - far, self.high + far)
+    }
+}
+
+/// 一次延伸侦察的结论
+#[derive(Clone, Copy)]
+pub enum Course {
+    /// 最优路径就在主对角线上：score、终点（两边相同）、gscore
+    Straight([i32; 3]),
+    /// 走出主对角线两边各 BAND 格的路径，在每一行都不超过到那一行为止的最高分加这个数（是负数）
+    Banded(i32),
+    Unknown,
+}
+
+#[derive(Drop)]
+pub struct Scout {
+    costs: Costs,
+    k: usize,
+    /// 每个词在查询里最后一次出现的位置加一；0 表示没有
+    heads: Vec<u8>,
+    /// 同一个词的上一个位置加一
+    links: Vec<u8>,
+    /// 当前的查询，末尾有余量；编过索引时才有长度
+    query: Vec<u8>,
+    /// 各对角线的命中数，下标是 i - j + 查询长 - 1
+    hits: Vec<u8>,
+    /// 命中多的对角线
+    strong: Vec<Lane>,
+    /// 还要做动态规划的各片对角线
+    pub strips: Vec<Strip>,
+    /// 无空位比对达到 `Found::score` 的对角线从哪一条到哪一条，按 i - j 计
+    pub lines: (i32, i32),
+    /// 延伸的目标，末尾有余量
+    target: Vec<u8>,
+    /// 主对角线上每一串匹配从哪里开始，当时的得分和最高分
+    runs: Vec<(u32, i32, i32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Lane {
+    /// 在 hits 里的下标
+    at: i32,
+    hits: i32,
+    /// 这条对角线上无空位比对得分的上界
+    most: i32,
+    /// 扫过以后 most 就是真正的最高分，end 是终点的行号
+    scanned: bool,
+    end: i32,
+    /// W 的上界，扫过以后是准确值
+    worth: i32,
+    /// 以它结尾的、从左边和从右边连过来的最大和
+    left: i32,
+    right: i32,
+    /// 得分够高的、有空位的比对可能用到它
+    useful: bool,
+}
+
+#[inline(always)]
+unsafe fn load(at: *const u8) -> V {
+    unsafe { (at as *const V).read_unaligned() }
+}
+
+#[inline(always)]
+fn higher(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+#[inline(always)]
+fn lower(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// 把碱基抄到 `to`，后面补 32 个 `pad`。返回 false 表示里面有 N
+fn copy_bases(from: &[u8], to: &mut Vec<u8>, pad: u8) -> bool {
+    let n = from.len();
+    to.clear();
+    to.extend_from_slice(from);
+    to.resize(n + 32, pad);
+    let p = to.as_ptr();
+    let mut seen = V::splat(0);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        seen = seen | unsafe { load(p.add(i)) };
+        i += 32;
+    }
+    let mut rest = 0u8;
+    while i < n {
+        rest |= unsafe { *p.add(i) };
+        i += 1;
+    }
+    seen.reduce_or() | rest < 4
+}
+
+impl Scout {
+    pub fn new() -> Scout {
+        Scout {
+            costs: Costs { a: 0, b: 0, open: 0, extend: 0 },
+            k: 0,
+            heads: Vec::new(),
+            links: Vec::new(),
+            query: Vec::new(),
+            hits: Vec::new(),
+            strong: Vec::new(),
+            strips: Vec::new(),
+            lines: (0, 0),
+            target: Vec::new(),
+            runs: Vec::new(),
+        }
+    }
+
+    /// 记下参数和查询。返回 false 表示这种参数或查询用不了
+    fn load_query(&mut self, costs: Costs, query: &[u8]) -> bool {
+        let k = if costs.a < 1 || costs.b < 0 { 0 } else { (costs.b / costs.a + 1) as usize };
+        if k < 3 || k > 6 || query.len() < k || query.len() > 250 || costs.extend < 1 || costs.open < costs.a * (k as i32 - 1) {
+            return false;
+        }
+        if k != self.k {
+            self.heads.clear();
+            self.heads.resize(1 << (2 * k), 0);
+            self.k = k;
+        }
+        self.costs = costs;
+        copy_bases(query, &mut self.query, 8)
+    }
+
+    /// 给查询编索引。返回 false 表示这种参数或查询用不了
+    pub fn prepare(&mut self, costs: Costs, query: &[u8]) -> bool {
+        let fits = self.load_query(costs, query);
+        if fits { self.index(); }
+        fits
+    }
+
+    fn index(&mut self) {
+        let k = self.k;
+        self.heads.fill(0);
+        let qlen = self.query.len() - 32;
+        self.links.clear();
+        self.links.resize(qlen + 1, 0);
+        let mask = (1usize << (2 * k)) - 1;
+        let mut word = 0usize;
+        let mut j = 0usize;
+        while j < qlen {
+            unsafe {
+                word = (word << 2 | *self.query.as_ptr().add(j) as usize) & mask;
+                j += 1;
+                if j >= k {
+                    let head = self.heads.as_mut_ptr().add(word);
+                    *self.links.as_mut_ptr().add(j) = *head;
+                    *head = j as u8;
+                }
+            }
+        }
+    }
+
+    /// 数 `target` 与查询在各条对角线上有多少个词相同
+    fn count(&mut self, target: &[u8]) {
+        let k = self.k;
+        let qlen = self.query.len() - 32;
+        let n = target.len();
+        let mask = (1usize << (2 * k)) - 1;
+        self.hits.clear();
+        self.hits.resize(n + qlen + 32, 0);
+        let hits = self.hits.as_mut_ptr();
+        let (heads, links) = (self.heads.as_ptr(), self.links.as_ptr());
+        let mut word = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            unsafe {
+                word = (word << 2 | *target.as_ptr().add(i) as usize) & mask;
+                let mut j = *heads.add(word) as usize;
+                // 前 k - 1 个词不完整
+                if i + 1 < k { j = 0; }
+                let row = hits.add(i + qlen);
+                // 查询下标是 j - 1，所以对角线的下标是 i - (j - 1) + qlen - 1。多数词没有命中，命中两处的很少，
+                // 有没有第一处很难预测，所以不分支
+                *row.sub(j) += (j != 0) as u8;
+                j = *links.add(j) as usize;
+                while j != 0 {
+                    *row.sub(j) += 1;
+                    j = *links.add(j) as usize;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// 第 d 条对角线（目标比查询多走 d 步）上有多少个词相同
+    fn words(&self, d: i32, qlen: i32, tlen: i32) -> i32 {
+        let k = self.k as i32;
+        let (j, i) = if d < 0 { (-d, 0) } else { (0, d) };
+        let n = lower(qlen - j, tlen - i) - (k - 1);
+        let step = 33 - k;
+        let q = unsafe { self.query.as_ptr().add(j as usize) };
+        let t = unsafe { self.target.as_ptr().add(i as usize) };
+        let mut count = 0u32;
+        let mut at = 0i32;
+        while at < n {
+            let same = unsafe { load(q.add(at as usize)).simd_eq(load(t.add(at as usize))) }.to_bitmask() as u32;
+            // 连着 3 个相同，再连着 k 个（k 是 3 到 6）
+            let same = same & (same >> 1) & (same >> 2);
+            let mut same = same & (same >> (k as u32 - 3));
+            // 每次比 step 个词，它们都完整地在这 32 个碱基里；两条序列末尾补的编码互不相同，不会多数
+            same &= ((1u64 << step) - 1) as u32;
+            count += same.count_ones();
+            at += step;
+        }
+        count as i32
+    }
+
+    /// 查询从 h0 分起向目标的延伸（ksw_extend2）：能不能确定最优路径一直在主对角线上，或者离它不远。
+    /// 参数用不了、序列里有 N、目标比查询短时返回 Unknown。gscore 的含义同 `ksw::extend`，`bonus` 是它用到的 end_bonus。
+    ///
+    /// 设 M 是主对角线走到当前为止的最高分。离开主对角线以后的各段，每段扣 open，再按总距离扣 extend；命中数给出
+    /// 每条对角线上 a*命中数 - hop 的上界 W。只要任何一组对角线的 W 之和不超过 extend * 其中最远的距离，主对角线
+    /// 以外的格子就都不超过 M，不会改变最高分。还要确认：
+    ///   - 绕开一段再回到主对角线的，至少扣 open + 2 * extend，也不超过 M；
+    ///   - 最后一列上，主对角线以外的格子不超过 M - bonus，也就不影响 gscore；
+    ///   - 最后一次更新以前，不会因为比最高分低了 zdrop 而停下。
+    ///
+    /// 到过第 d 条对角线的路径比一路匹配至少少得 open + extend * d 分。主对角线自己丢的分不比这多时，这条对角线
+    /// 就不必看，所以只看两边各 `reach` 条。
+    ///
+    /// 走出窄带的路径：它在主对角线上的各段之和不超过 M + over（每次回来扣 open），别处的各段之和与上面一样算。
+    pub fn course(&mut self, costs: Costs, query: &[u8], target: &[u8], h0: i32, zdrop: i32, bonus: i32) -> Course {
+        let Costs { a, b, open, extend } = costs;
+        let qlen = query.len();
+        let n = target.len();
+        if n < qlen || bonus > open + extend || bonus < 0 || !self.load_query(costs, query) || !copy_bases(target, &mut self.target, 9) {
+            return Course::Unknown;
+        }
+        let (q, t) = (self.query.as_ptr(), self.target.as_ptr());
+
+        // 先走主对角线。around 是绕回来的最高分，apart 是它不算延长罚分的上界，over 是 apart 最多比 M 高多少，
+        // loss 是 M 最多比一路匹配少多少
+        let (mut at, mut max, mut max_at) = (h0, h0, 0usize);
+        let mut around = h0 - open - 2 * extend;
+        let mut apart = h0 - open;
+        let (mut over, mut loss) = (0i32, 0i32);
+        let (mut lost, mut straight) = (false, true);
+        let mut j = 0usize;
+        let mut start = 0usize;
+        self.runs.clear();
+        self.runs.push((0, h0, h0));
+        // 查询后面补的编码与什么都不同，所以最后一串匹配也以一个错配结束
+        loop {
+            let same = unsafe { load(q.add(j)).simd_eq(load(t.add(j))) }.to_bitmask();
+            let mut off = !(same as u32);
+            let mut x = 0usize;
+            while off != 0 {
+                x = j + off.trailing_zeros() as usize;
+                off &= off - 1;
+                let run = (x - start) as i32 * a;
+                at += run;
+                around += run;
+                apart += run;
+                if at > max {
+                    if lost { straight = false; }
+                    max = at;
+                    max_at = x;
+                }
+                if around > max { straight = false; }
+                over = higher(over, apart - max);
+                if x == qlen { break; }
+                at -= b;
+                if at <= 0 { at = DEAD; }
+                if zdrop > 0 && max - at > zdrop { lost = true; }
+                around = higher(around - b, max - open - 2 * extend);
+                apart = higher(apart - b, max - open);
+                start = x + 1;
+                loss = higher(loss, h0 + start as i32 * a - max);
+                self.runs.push((start as u32, at, max));
+            }
+            if x == qlen { break; }
+            j += 32;
+        }
+        let limit = max - bonus;
+        if at > limit && lost || around > higher(at, limit) { straight = false; }
+        // 主对角线以外的格子在最后一列上不超过它就没有影响
+        let most = higher(limit, at - 1);
+        let reach = higher(loss - open, h0 + qlen as i32 * a - most - open - 1) / extend;
+        let reach = lower(reach, n as i32);
+
+        let slack = a * (self.k as i32 - 1);
+        let hop = open - slack;
+        // 命中多的对角线：离主对角线多远，W 是多少
+        let mut strong = [(0i32, 0i32); 32];
+        let mut count = 0usize;
+        let mut sum = 0i32;
+        if reach <= NEAR {
+            let mut d = 1i32;
+            while d <= reach {
+                let mut side = 0;
+                while side < 2 {
+                    let h = self.words(if side == 0 { d } else { -d }, qlen as i32, n as i32);
+                    side += 1;
+                    let worth = a * h - hop;
+                    if worth <= 0 { continue; }
+                    if count == 32 { return Course::Unknown; }
+                    strong[count] = (d, worth);
+                    sum += worth;
+                    count += 1;
+                }
+                d += 1;
+            }
+        } else {
+            self.index();
+            let main = qlen as i32 - 1;
+            let rows = lower(n as i32, qlen as i32 + reach) as usize;
+            self.count(&target[..rows]);
+            let hits = self.hits.as_ptr();
+            let floor = V::splat((hop / a) as u8);
+            let mut at_lane = higher(main - reach, 0);
+            let end = main + reach + 1;
+            let total = (rows + qlen - 1) as i32;
+            let end = lower(end, total);
+            while at_lane < end {
+                let v = unsafe { load(hits.add(at_lane as usize)) };
+                let mut lanes = v.saturating_sub(floor).simd_ne(V::splat(0)).to_bitmask();
+                while lanes != 0 {
+                    let x = at_lane + lanes.trailing_zeros() as i32;
+                    lanes &= lanes - 1;
+                    if x == main || x >= end { continue; }
+                    if count == 32 { return Course::Unknown; }
+                    let worth = a * unsafe { *hits.add(x as usize) } as i32 - hop;
+                    strong[count] = (if x > main { x - main } else { main - x }, worth);
+                    sum += worth;
+                    count += 1;
+                }
+                at_lane += 32;
+            }
+        }
+        // beyond：到过窄带以外的路径，离开主对角线以后最多得多少分
+        let mut beyond = if reach > BAND { -extend * (BAND + 1) } else { DEAD };
+        let mut s = 0usize;
+        while s <= count {
+            let far = if s < count { strong[s].0 } else { BAND + 1 };
+            let (mut within, mut o) = (0i32, 0usize);
+            while o < count {
+                if strong[o].0 <= far { within += strong[o].1; }
+                o += 1;
+            }
+            if s < count && within > extend * far { straight = false; }
+            if far > BAND && reach > BAND { beyond = higher(beyond, within - extend * far); }
+            s += 1;
+        }
+        let banded = if over + beyond < 0 { Course::Banded(over + beyond) } else { Course::Unknown };
+        if !straight { return banded; }
+
+        // 最后一列：第 d 条对角线上从第 j 列（第 i 行）起、以最后一列结尾的一段得 tail 分，它离开主对角线时两边都
+        // 还没走过 i 和 j，所以格子不超过 M(较小者) + sum + tail - open - extend * d。
+        // 要求它不超过 limit，或者小于主对角线上的 gscore。tail 不超过 open + W，所以只有近的要看
+        let runs = self.runs.as_ptr();
+        let last = self.runs.len() - 1;
+        let mut d = 1i32;
+        while d <= reach && extend * d < max - most + 2 * sum {
+            let spare = most - sum + open + extend * d;
+            let mut side = 0;
+            while side < 2 {
+                let shift = if side == 0 { d } else { -d };
+                let mut i = qlen as i32 - 1 + shift;
+                let mut j = qlen as i32 - 1;
+                let mut tail = 0i32;
+                let mut r = last;
+                if i < n as i32 {
+                    while i >= 0 && j >= 0 {
+                        tail += if unsafe { *t.add(i as usize) == *q.add(j as usize) } { a } else { -b };
+                        let p = lower(i, j);
+                        let allowed = unsafe {
+                            while (*runs.add(r)).0 as i32 > p { r -= 1; }
+                            let (start, from, before) = *runs.add(r);
+                            spare - higher(before, from + (p - start as i32) * a)
+                        };
+                        if tail > allowed { return banded; }
+                        // 一路都匹配也到不了
+                        if tail + j * a <= allowed { break; }
+                        i -= 1;
+                        j -= 1;
+                    }
+                }
+                side += 1;
+            }
+            d += 1;
+        }
+        Course::Straight([max, max_at as i32, if at > limit { at } else { -1 }])
+    }
+
+    /// 扫一条对角线：求出无空位的最高分、第一次达到它的行，和 W
+    fn scan(&self, target: *const u8, n: i32, lane: &mut Lane) {
+        let Costs { a, b, open, .. } = self.costs;
+        let qlen = self.query.len() as i32 - 32;
+        let shift = lane.at - (qlen - 1);
+        // 查询的 [from, to) 落在目标里
+        let from = if shift < 0 { -shift } else { 0 };
+        let to = if qlen < n - shift { qlen } else { n - shift };
+        let (mut run, mut best, mut end) = (0i32, 0i32, -1i32);
+        // 分成几段、每段先扣 open：最后一段没完的、已经完了的
+        let (mut inside, mut closed, mut worth) = (-open, 0i32, i32::MIN / 2);
+        let mut j = from;
+        let mut start = from; // 当前这一串匹配的开头
+        let q = self.query.as_ptr();
+        let t = target.wrapping_offset(shift as isize);
+        while j < to {
+            let same = unsafe { load(q.add(j as usize)).simd_eq(load(t.wrapping_offset(j as isize))) }.to_bitmask();
+            let mut off = !(same as u32);
+            if to - j < 32 {
+                off &= (1u32 << (to - j)) - 1;
+            }
+            while off != 0 {
+                let x = j + off.trailing_zeros() as i32;
+                off &= off - 1;
+                run += (x - start) * a;
+                inside += (x - start) * a;
+                if run > best {
+                    best = run;
+                    end = x - 1;
+                }
+                worth = higher(worth, inside);
+                closed = higher(closed, inside);
+                run = higher(run - b, 0);
+                inside = higher(inside - b, closed - open);
+                start = x + 1;
+            }
+            j += 32;
+        }
+        if to > start {
+            run += (to - start) * a;
+            inside += (to - start) * a;
+            if run > best {
+                best = run;
+                end = to - 1;
+            }
+            worth = higher(worth, inside);
+        }
+        lane.most = best;
+        lane.end = end + shift;
+        lane.worth = worth;
+        lane.scanned = true;
+    }
+
+    /// 从终点往回走，到得分够 `score` 为止，返回起点的行号
+    fn back(&self, target: &[u8], at: i32, end: i32, score: i32) -> i32 {
+        let shift = at - (self.query.len() as i32 - 33);
+        let (mut i, mut sum) = (end, 0i32);
+        loop {
+            let same = unsafe { *target.as_ptr().add(i as usize) == *self.query.as_ptr().add((i - shift) as usize) };
+            sum += if same { self.costs.a } else { -self.costs.b };
+            if sum == score {
+                return i;
+            }
+            i -= 1;
+        }
+    }
+
+    /// 已经 `prepare` 过的查询与 `target` 的局部比对。`target` 里没有 N，后面至少还有 32 字节可读。
+    /// `least` 是有用的最低分，要大于 open：只经过弱对角线的比对得分不超过 open。
+    pub fn probe(&mut self, target: &[u8], least: i32) -> Verdict {
+        let Costs { a, open, extend, .. } = self.costs;
+        let k = self.k;
+        let qlen = self.query.len() - 32;
+        let n = target.len();
+        self.count(target);
+        let hits = self.hits.as_ptr();
+        // 挑出在多段比对里可能有用的对角线：命中数 h 满足 a*h + a*(k-1) > open
+        let slack = a * (k as i32 - 1);
+        let hop = open - slack;
+        let weak = hop / a;
+        let floor = V::splat(weak as u8);
+        let total = n + qlen - 1;
+        self.strong.clear();
+        let mut top = 0i32;
+        let mut at = 0usize;
+        while at < total {
+            let v = unsafe { load(hits.add(at)) };
+            let mut lanes = v.saturating_sub(floor).simd_ne(V::splat(0)).to_bitmask();
+            while lanes != 0 {
+                let x = at + lanes.trailing_zeros() as usize;
+                lanes &= lanes - 1;
+                let h = unsafe { *hits.add(x) } as i32;
+                self.strong.push(Lane {
+                    at: x as i32,
+                    hits: h,
+                    most: a * h + slack,
+                    scanned: false,
+                    end: 0,
+                    worth: a * h - hop,
+                    left: 0,
+                    right: 0,
+                    useful: false,
+                });
+                top = higher(top, h);
+            }
+            at += 32;
+        }
+        // 先扫命中最多的，得到下界，再扫其余可能更高的
+        let mut best = 0i32;
+        let count = self.strong.len();
+        let strong = self.strong.as_mut_ptr();
+        let mut pass = 0;
+        while pass < 2 {
+            let mut s = 0usize;
+            while s < count {
+                let lane = unsafe { &mut *strong.add(s) };
+                let wanted = if pass == 0 { lane.hits == top } else { lane.most >= higher(best, least) };
+                if wanted && !lane.scanned {
+                    self.scan(target.as_ptr(), n as i32, lane);
+                    best = higher(best, lane.most);
+                }
+                s += 1;
+            }
+            pass += 1;
+        }
+        let goal = higher(best, least);
+        // 没有空位的：最先达到最高分的行，同一行里最靠前的列
+        let mut found = Found { score: best, te: i32::MAX, qe: i32::MAX, tb: 0, qb: 0 };
+        let mut line = 0i32;
+        self.lines = (i32::MAX, i32::MIN);
+        let mut s = 0usize;
+        while s < count {
+            let lane = unsafe { &*strong.add(s) };
+            if lane.scanned && lane.most == best {
+                let d = lane.at - (qlen as i32 - 1);
+                self.lines = (lower(self.lines.0, d), higher(self.lines.1, d));
+            }
+            if lane.scanned && lane.most == best && lane.end <= found.te {
+                let qe = lane.end - (lane.at - (qlen as i32 - 1));
+                if lane.end < found.te || qe < found.qe {
+                    found.te = lane.end;
+                    found.qe = qe;
+                    line = lane.at;
+                }
+            }
+            s += 1;
+        }
+        self.strips.clear();
+        if count > 0 && self.chain(goal, n, hits) {
+            // 用不上的去掉，其余的用准确的 W 再看一次
+            let mut kept = 0usize;
+            let mut s = 0usize;
+            while s < count {
+                let mut lane = unsafe { *strong.add(s) };
+                if lane.useful {
+                    if !lane.scanned {
+                        self.scan(target.as_ptr(), n as i32, &mut lane);
+                    }
+                    unsafe { *strong.add(kept) = lane; }
+                    kept += 1;
+                }
+                s += 1;
+            }
+            self.strong.truncate(kept);
+            self.strips.clear();
+            self.chain(goal, n, hits);
+        }
+        if self.strips.len() > 0 {
+            return Verdict::Unsure(found);
+        }
+        if best < least {
+            return Verdict::Below;
+        }
+        found.tb = self.back(target, line, found.te, best);
+        found.qb = found.qe - (found.te - found.tb);
+        Verdict::Solved(found)
+    }
+
+    /// 有没有带空位的比对可能达到 `goal`；有就把它们所在的对角线写进 `strips`
+    fn chain(&mut self, goal: i32, n: usize, hits: *const u8) -> bool {
+        let Costs { a, open, extend, .. } = self.costs;
+        let slack = a * (self.k as i32 - 1);
+        let hop = open - slack;
+        let weak = hop / a;
+        let qlen = self.query.len() as i32 - 32;
+        let total = n as i32 + qlen - 1;
+        let count = self.strong.len();
+        let strong = self.strong.as_mut_ptr();
+        // left、right：左边、右边至少取一条对角线的最大和，已经扣掉走到这一条的路程
+        let mut came = NONE;
+        let mut at = 0i32;
+        let mut s = count;
+        while s > 0 {
+            s -= 1;
+            let lane = unsafe { &mut *strong.add(s) };
+            if s + 1 < count {
+                came -= (at - lane.at) * extend;
+            }
+            at = lane.at;
+            lane.right = came;
+            came = higher(came, higher(came, 0) + lane.worth);
+        }
+        came = NONE;
+        let mut any = false;
+        // 当前这一片：首尾两条对角线和两种上界
+        let (mut low, mut high, mut many, mut one) = (0i32, -1i32, NONE, NONE);
+        s = 0;
+        while s < count {
+            let lane = unsafe { &mut *strong.add(s) };
+            if s > 0 {
+                came -= (lane.at - at) * extend;
+            }
+            at = lane.at;
+            lane.left = came;
+            // 这一条加上至少一条别的强对角线
+            let others = higher(higher(lane.left, lane.right), lane.left + lane.right);
+            let bound = open + lane.worth + others;
+            let mut alone = NONE;
+            // 这一条只有弱对角线作陪：弱的一段不超过 open，所以只有去了又回来才可能更高，至少多走一步。
+            // 太远的不必逐个看，按紧挨着、没有命中的算就够了
+            if open + lane.worth - 2 * extend >= goal {
+                let mut beside = -extend;
+                let mut d = 1i32;
+                while d <= hop / extend + 1 {
+                    let (x, y) = (at - d, at + d);
+                    if x >= 0 {
+                        let h = unsafe { *hits.add(x as usize) } as i32;
+                        if h <= weak { beside = higher(beside, a * h - d * extend); }
+                    }
+                    if y < total {
+                        let h = unsafe { *hits.add(y as usize) } as i32;
+                        if h <= weak { beside = higher(beside, a * h - d * extend); }
+                    }
+                    d += 1;
+                }
+                alone = open + lane.worth + beside - hop - extend;
+            }
+            lane.useful = bound >= goal || alone >= goal;
+            if lane.useful {
+                any = true;
+                // 有没有比对可能同时用到左边某一条和这一条或它右边的
+                let onward = higher(lane.right, lane.worth + higher(lane.right, 0));
+                if high >= 0 && open + lane.left + onward < goal {
+                    self.strip(low, high, many, one);
+                    high = -1;
+                }
+                if high < 0 { (low, many, one) = (at, NONE, NONE); }
+                many = higher(many, bound);
+                one = higher(one, alone);
+                high = at;
+            }
+            came = higher(came, higher(came, 0) + lane.worth);
+            s += 1;
+        }
+        if high >= 0 {
+            self.strip(low, high, many, one);
+        }
+        any
+    }
+
+    fn strip(&mut self, low: i32, high: i32, many: i32, one: i32) {
+        let Costs { a, open, extend, .. } = self.costs;
+        let main = self.query.len() as i32 - 33;
+        let hop = open - a * (self.k as i32 - 1);
+        self.strips.push(Strip { low: low - main, high: high - main, many, one, extend, hop });
+    }
+}

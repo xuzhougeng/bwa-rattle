@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use crate::cnum::{at, atof, atoi, atol, is_digit, is_punct, strtod, strtol};
 use crate::driver::{self, Job};
-use crate::index::Index;
+use crate::fmindex::FmIndex;
+use crate::index::{self, Index};
 use crate::mathx::{c_int, log};
 use crate::opts::{self, MemOpt};
 use crate::out;
@@ -26,8 +27,11 @@ pub fn run() -> i32 {
     if args.len() < 2 {
         return usage();
     }
+    if args[1] == b"dense-sa" {
+        return dense_sa(&args[2..]);
+    }
     if args[1] != b"mem" {
-        eprintln!("[main] unrecognized command '{}' (only 'mem' is implemented)", text(&args[1]));
+        eprintln!("[main] unrecognized command '{}' (only 'mem' and 'dense-sa' are implemented)", text(&args[1]));
         return 1;
     }
     let mut pg = format!("@PG\tID:bwa\tPN:bwa\tVN:{VERSION}\tCL:").into_bytes();
@@ -50,8 +54,41 @@ fn usage() -> i32 {
     eprintln!("\nProgram: bwa (alignment via Burrows-Wheeler transformation), Rattle implementation");
     eprintln!("Version: {VERSION}\n");
     eprintln!("Usage:   bwa <command> [options]\n");
-    eprintln!("Command: mem           BWA-MEM algorithm\n");
+    eprintln!("Command: mem           BWA-MEM algorithm");
+    eprintln!("         dense-sa      write <idxbase>.dsa, a denser suffix array that makes 'mem' faster\n");
     1
+}
+
+/// 只有 Rattle 版才有的命令：从已有的索引生成更密的后缀数组采样。`mem` 有它就用，输出不变
+fn dense_sa(args: &[Vec<u8>]) -> i32 {
+    let started = Instant::now();
+    let (mut interval, mut n_threads) = (8, 1);
+    let mut getopt = GetOpt::new(args, b"i:t:");
+    while let Some((c, arg)) = getopt.next() {
+        match c {
+            b'i' => interval = atoi(arg),
+            b't' => n_threads = atoi(arg).max(1),
+            _ => return 1,
+        }
+    }
+    if getopt.positional.len() != 1 || interval < 1 || interval > 1 << 20 || !(interval as u32).is_power_of_two() {
+        eprintln!("\nUsage:   bwa dense-sa [-i INT] [-t INT] <idxbase>\n");
+        eprintln!("Options: -i INT        keep one of every INT suffix array entries, a power of 2 [8]");
+        eprintln!("         -t INT        number of threads [1]\n");
+        return 1;
+    }
+    let Some(prefix) = index::locate(getopt.positional[0]) else { return 1 };
+    let fm = FmIndex::load(&prefix, n_threads as usize, false, 1);
+    match fm.write_dense(&prefix, interval.trailing_zeros(), n_threads as usize) {
+        Ok(size) => {
+            eprintln!("[main] wrote {size} bytes to {prefix}.dsa in {:.3} sec", started.elapsed().as_secs_f64());
+            0
+        }
+        Err(e) => {
+            eprintln!("[main] fail to write '{prefix}.dsa': {e}");
+            1
+        }
+    }
 }
 
 const OPTIONS: &[u8] = b"51qpaMCSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:o:f:W:x:G:h:y:K:X:H:F:z:";
@@ -59,6 +96,8 @@ const OPTIONS: &[u8] = b"51qpaMCSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:
 /// GNU getopt：选项可以出现在位置参数之后，`--` 之后全是位置参数
 struct GetOpt<'a> {
     args: &'a [Vec<u8>],
+    /// 认识的选项，带参数的后面跟冒号
+    options: &'static [u8],
     next: usize,
     /// 正在解析的那一串短选项里的位置，0 表示没有
     within: usize,
@@ -66,6 +105,10 @@ struct GetOpt<'a> {
 }
 
 impl<'a> GetOpt<'a> {
+    fn new(args: &'a [Vec<u8>], options: &'static [u8]) -> GetOpt<'a> {
+        GetOpt { args, options, next: 0, within: 0, positional: Vec::new() }
+    }
+
     /// 下一个选项及其参数；出错时选项为 '?'
     fn next(&mut self) -> Option<(u8, &'a [u8])> {
         if self.within == 0 {
@@ -92,9 +135,9 @@ impl<'a> GetOpt<'a> {
         let arg = &self.args[self.next][..];
         let c = arg[self.within];
         self.within += 1;
-        let known = if c == b':' { None } else { OPTIONS.iter().position(|&o| o == c) };
+        let known = if c == b':' { None } else { self.options.iter().position(|&o| o == c) };
         let takes_value = match known {
-            Some(i) => at(OPTIONS, i + 1) == b':',
+            Some(i) => at(self.options, i + 1) == b':',
             None => false,
         };
         let mut value = &[][..];
@@ -380,7 +423,7 @@ fn mem(args: &[Vec<u8>], pg: &[u8]) -> i32 {
     let mut header: Option<Vec<u8>> = None;
     let mut pes = None;
 
-    let mut getopt = GetOpt { args, next: 0, within: 0, positional: Vec::new() };
+    let mut getopt = GetOpt::new(args, OPTIONS);
     while let Some((c, arg)) = getopt.next() {
         match c {
             b'k' => (opt.min_seed_len, given.min_seed_len) = (atoi(arg), true),
@@ -475,7 +518,7 @@ fn mem(args: &[Vec<u8>], pg: &[u8]) -> i32 {
     }
     opt.mat = opts::score_matrix(opt.a, opt.b);
 
-    let Some(mut index) = Index::load(positional[0], opt.n_threads as usize) else { return 1 };
+    let Some(mut index) = Index::load(positional[0], opt.n_threads as usize, opt.min_seed_len) else { return 1 };
     if ignore_alt {
         for c in index.refseq.contigs.iter_mut() {
             c.is_alt = false;

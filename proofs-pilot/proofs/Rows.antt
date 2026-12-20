@@ -1,0 +1,62 @@
+-- 代码用到的、与命题无关的事实：一行的长度，和一行的得分最多比上一行大 a（所以 u32 不溢出）。
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rescue_bound.specs use Below, blank, cell, gap, paired, row, top
+from Rattle.rescue_bound.types use Cell, Scoring
+from RattleGenerated.Prelude use
+    List, Some, [], drop, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from native.Nat use max-le
+from std.Path use ap, ◌∙◌
+
+pub length-blank : (query : List ℕ) → length (blank query) ≡ length query
+length-blank [] = refl
+length-blank (q ∷ qs) = ap suc (length-blank qs)
+
+pub length-row : (s : Scoring) (t : ℕ) (query : List ℕ) (above : List Cell) (diagonal f : ℕ)
+    → length above ≡ length query
+    → length (row s t query above diagonal f) ≡ length query
+length-row s t [] above diagonal f same = refl
+length-row s t (q ∷ qs) [] diagonal f same = same
+length-row s t (q ∷ qs) (up ∷ above) diagonal f same = ap suc (length-row s t qs above _ _ omega)
+
+pub below-at : (limit : ℕ) (cells : List Cell) (j : ℕ) {c : Cell}
+    → Below limit cells
+    → get_elem? cells j ≡ Some c
+    → c.h ≤ limit
+below-at limit [] j small found = absurd grind_qf
+below-at limit (d ∷ cells) zero small found = grind_qf
+below-at limit (d ∷ cells) (suc j) small found = below-at limit cells j small.2 found
+
+pub below-more : (one other : ℕ) (cells : List Cell) → one ≤ other → Below one cells → Below other cells
+below-more one other [] more small = tt
+below-more one other (c ∷ cells) more small = (omega, omega, below-more one other cells more small.2)
+
+pub blank-below : (query : List ℕ) (limit : ℕ) → Below limit (blank query)
+blank-below [] limit = tt
+blank-below (q ∷ qs) limit = (omega, omega, blank-below qs limit)
+
+pub row-below : (s : Scoring) (t limit : ℕ) (query : List ℕ) (above : List Cell) (diagonal f : ℕ)
+    → Below limit above
+    → diagonal ≤ limit
+    → f ≤ limit + s.a
+    → Below (limit + s.a) (row s t query above diagonal f)
+row-below s t limit [] above diagonal f small high low = tt
+row-below s t limit (q ∷ qs) [] diagonal f small high low = tt
+row-below s t limit (q ∷ qs) (up ∷ above) diagonal f small high low =
+    let pair : paired s diagonal q t ≤ limit + s.a = grind only (high) in
+    let here : top s t q up diagonal f ≤ limit + s.a = max-le pair (max-le omega low) in
+    (here, max-le omega omega,
+     row-below s t limit qs above up.h _ small.2 small.0 (max-le omega omega))
+
+-- 循环走一步：剩下的一段展开成一个格子和更短的一段
+pub row-step : (s : Scoring) (t : ℕ) (query : List ℕ) (above : List Cell) (j : ℕ) {q : ℕ} {up : Cell} (diagonal f : ℕ)
+    → get_elem? query j ≡ Some q
+    → get_elem? above j ≡ Some up
+    → row s t (drop j query) (drop j above) diagonal f
+      ≡ cell (top s t q up diagonal f) (gap (top s t q up diagonal f) up.e s.o_del s.e_del)
+        ∷ row s t (drop (j + 1) query) (drop (j + 1) above) up.h (gap (top s t q up diagonal f) f s.o_ins s.e_ins)
+row-step s t query above j {q} diagonal f at_query at_above =
+    ap (λ l. row s t l (drop j above) diagonal f) (drop_next query j at_query)
+    ∙ ap (λ l. row s t (q ∷ drop (j + 1) query) l diagonal f) (drop_next above j at_above)

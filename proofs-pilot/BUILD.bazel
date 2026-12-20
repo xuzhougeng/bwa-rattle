@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# 不写 axioms，也不写 proved = False：任何公理或缺口都会让构建失败
+rattle_library(
+    name = "rescue_bound",
+    visibility = ["//proofs-pilot:__subpackages__"],
+    deps = ["@rattle//library/std"],
+)

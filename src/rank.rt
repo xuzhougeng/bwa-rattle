@@ -28,6 +28,41 @@ pub struct Rank {
     pub l2: [u64; 5],
 }
 
+/// 后缀数组的采样：每 2^shift 行一个。存的是坐标加一，所以第 0 行是 0，坐标算出来正好是 -1，与 bwa 相同。
+/// 坐标的低 32 位和更高的 8 位分开放；`high` 为空表示都是 0
+#[derive(Drop)]
+pub struct Samples {
+    pub shift: u32,
+    pub low: Vec<u32>,
+    pub high: Vec<u8>,
+}
+
+impl Samples {
+    /// 这一行有没有采样
+    #[inline(always)]
+    pub fn has(&self, k: u64) -> bool {
+        k & ((1u64 << self.shift) - 1) == 0
+    }
+
+    /// 第 k 行的采样放在哪里
+    #[inline(always)]
+    pub fn needs(&self, k: u64) -> *const u8 {
+        unsafe { self.low.as_ptr().add((k >> self.shift) as usize) as *const u8 }
+    }
+
+    /// 从一行往前走了 `steps` 步到达有采样的第 k 行，求那一行的坐标
+    #[inline(always)]
+    pub fn get(&self, k: u64, steps: u64) -> u64 {
+        let i = (k >> self.shift) as usize;
+        unsafe {
+            let mut next = *self.low.as_ptr().add(i) as u64;
+            if self.high.len() > 0 {
+                next |= (*self.high.as_ptr().add(i) as u64) << 32;
+            }
+            (next + steps).wrapping_sub(1)
+        }
+    }
+}
 
 /// 双字里每隔一位取一位，紧排到低 32 位
 #[inline(always)]
@@ -73,7 +108,7 @@ impl Rank {
 
     /// 前 k+1 行中编码 ≥0、≥1、≥2、≥3、≥4 的碱基数
     #[inline(always)]
-    fn at_least(&self, k: u64) -> [u64; 5] {
+    pub fn at_least(&self, k: u64) -> [u64; 5] {
         let k = k - (k >= self.primary) as u64;
         unsafe {
             let b = &*self.blocks.as_ptr().add((k >> 6) as usize);
@@ -174,24 +209,14 @@ impl Rank {
         }
     }
 
-    /// bwt_sa：后缀数组第 k 行的值
-    #[inline(always)]
-    pub fn position(&self, k: u64, sa: &[u64], sa_shift: u32) -> u64 {
-        let mask = (1u64 << sa_shift) - 1;
-        let (mut k, mut steps) = (k, 0u64);
-        while k & mask != 0 {
-            k = self.back(k);
-            steps += 1;
-        }
-        unsafe { steps.wrapping_add(*sa.as_ptr().add((k >> sa_shift) as usize)) }
-    }
-
     /// bwt_sa：把 `rows` 里的每个行号换成后缀数组的值。
     ///
-    /// 每一步都要等一次内存，所以同时推进多个查询，让这些等待重叠。最高位为 1 的已经是坐标，只去掉这一位。
-    pub fn locate(&self, rows: &mut [u64], sa: &[u64], sa_shift: u32) {
-        const LANES: usize = 16;
-        let mask = (1u64 << sa_shift) - 1;
+    /// 每一步都要等一次内存，所以同时推进多个查询：先用一个很短的循环把各个要读的地方都碰一下，让等待重叠。
+    /// 最高位为 1 的已经是坐标，只去掉这一位。返回值没有意义，只是免得编译器去掉那些读。
+    pub fn locate(&self, rows: &mut [u64], sa: &Samples) -> u64 {
+        const LANES: usize = 48;
+        let mut sink = 0u64;
+        let mut wants = [self.blocks.as_ptr() as *const u8; LANES];
         let mut at = [0u64; LANES];
         let mut id = [0usize; LANES];
         let mut steps = [0u64; LANES];
@@ -210,13 +235,27 @@ impl Rank {
             let mut i = 0;
             while i < active {
                 let k = at[i];
-                if k & mask != 0 {
+                // 不分支地选一个地址
+                let (here, back) = (sa.needs(k) as usize, self.needs_back(k) as usize);
+                let choose = (sa.has(k) as usize).wrapping_neg();
+                wants[i] = (back ^ ((here ^ back) & choose)) as *const u8;
+                i += 1;
+            }
+            i = 0;
+            while i < active {
+                sink = sink.wrapping_add(unsafe { **wants.as_ptr().add(i) } as u64);
+                i += 1;
+            }
+            i = 0;
+            while i < active {
+                let k = at[i];
+                if !sa.has(k) {
                     at[i] = self.back(k);
                     steps[i] += 1;
                     i += 1;
                     continue;
                 }
-                unsafe { *rows.as_mut_ptr().add(id[i]) = steps[i].wrapping_add(*sa.as_ptr().add((k >> sa_shift) as usize)) };
+                unsafe { *rows.as_mut_ptr().add(id[i]) = sa.get(k, steps[i]) };
                 while next < rows.len() && self.done(rows, next) {
                     next += 1;
                 }
@@ -233,6 +272,7 @@ impl Rank {
                 }
             }
         }
+        sink
     }
 
     #[inline(always)]

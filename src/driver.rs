@@ -1,5 +1,6 @@
 //! 批处理：fastmap.c 的流水线与 bwamem.c 的 mem_process_seqs。
 
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::chain;
@@ -7,12 +8,12 @@ use crate::extend;
 use crate::index::Index;
 use crate::opts::{self, MemOpt};
 use crate::out::{self, debug};
-use crate::pair::{self, InsertSize};
+use crate::pair::{self, InsertSize, Place};
 use crate::region::{self, Patching, Region};
 use crate::sam::{self, Target};
 use crate::sched;
 use crate::scratch::Scratch;
-use crate::seqio::{self, Read, Reader};
+use crate::seqio::{self, Batch, Read, Reader};
 
 pub struct Job<'a> {
     pub opt: &'a MemOpt,
@@ -30,6 +31,7 @@ pub struct Job<'a> {
 #[derive(Default)]
 struct Work {
     regions: Vec<Region>,
+    place: Place,
     sam: Vec<u8>,
 }
 
@@ -74,7 +76,7 @@ fn debug_name(before: &str, name: &[u8], after: &str) {
 
 /// 把一批 read 分组，返回各组的起点和最后的终点。一组最多 `most` 条，碱基数到了 `bases` 就不再加；
 /// 组太大则各线程的活不匀。`paired` 时不拆开一对
-fn groups(reads: &[&Read], most: usize, bases: usize, paired: bool) -> Vec<usize> {
+fn groups(reads: &[Read], most: usize, bases: usize, paired: bool) -> Vec<usize> {
     let mut starts = vec![0];
     let (mut n, mut size) = (0, 0);
     for (i, s) in reads.iter().enumerate() {
@@ -89,29 +91,44 @@ fn groups(reads: &[&Read], most: usize, bases: usize, paired: bool) -> Vec<usize
     starts
 }
 
-/// SAM 文本在 C 里是以 NUL 结尾的字符串：序列里的 '-' 写成 NUL，其后的内容都不会输出。
-/// `join` 时把一组的文本都拼到第一条里
-fn tidy(work: &mut [Work], join: bool) {
-    let (first, rest) = work.split_at_mut(1);
-    let first = &mut first[0].sam;
-    first.truncate(seqio::until_nul(first).len());
-    if join {
-        first.reserve(rest.iter().map(|w| w.sam.len()).sum());
+/// 一条 read 的 SAM 文本写完了，接到 `to` 后面，并把 `sam` 清空留给下一条。
+/// 这段文本在 C 里是以 NUL 结尾的字符串：序列里的 '-' 写成 NUL，其后的内容都不会输出。
+fn hand_over(sam: &mut Vec<u8>, to: &mut Vec<u8>) {
+    to.extend_from_slice(seqio::until_nul(sam));
+    sam.clear();
+}
+
+/// 写完的文本缓冲，留给后面的批次用：新要来的内存第一次写时很慢
+struct Spare(Mutex<Vec<Vec<u8>>>);
+
+impl Spare {
+    /// 太大的不留，免得少数长读段的缓冲一直占着内存
+    const LARGEST: usize = 1 << 18;
+
+    fn take(&self, room: usize) -> Vec<u8> {
+        let mut text = self.0.lock().unwrap().pop().unwrap_or_default();
+        text.reserve(room);
+        text
     }
-    for w in rest {
-        let text = seqio::until_nul(&w.sam);
-        if join {
-            first.extend_from_slice(text);
-            w.sam = Vec::new();
-        } else {
-            let n = text.len();
-            w.sam.truncate(n);
+
+    fn give_back(&self, texts: Vec<Vec<u8>>) {
+        let mut spare = self.0.lock().unwrap();
+        for mut text in texts {
+            if text.capacity() > 0 && text.capacity() <= Spare::LARGEST {
+                text.clear();
+                spare.push(text);
+            }
         }
     }
 }
 
-/// mem_process_seqs：处理一批 read，得到各条的 SAM 文本；`join` 时可能几条的拼在一起，次序不变
-fn process(job: &Job, opt: &MemOpt, reads: &[&Read], done: i64, scratch: &mut [Scratch], join: bool) -> Vec<Work> {
+/// 给一组 read 的 SAM 文本预留的大小
+fn room(reads: &[Read]) -> usize {
+    reads.iter().map(|s| s.name.len() + 2 * s.seq.len() + 160).sum()
+}
+
+/// mem_process_seqs：处理一批 read，得到各条的 SAM 文本；给了 `spare` 时可能几条的拼在一起，次序不变
+fn process(job: &Job, opt: &MemOpt, reads: &[Read], done: i64, scratch: &mut [Scratch], spare: Option<&Spare>) -> Vec<Work> {
     let started = Instant::now();
     let index = job.index;
     let target = &Target { opt, refseq: &index.refseq, rg_id: job.rg_id };
@@ -121,59 +138,67 @@ fn process(job: &Job, opt: &MemOpt, reads: &[&Read], done: i64, scratch: &mut [S
 
     sched::for_each_group(scratch, &mut work, &groups(reads, 256, 40000, false), |scratch, from, w| {
         let group = &reads[from..from + w.len()];
-        let seqs: Vec<&[u8]> = group.iter().map(|s| &s.seq[..]).collect();
+        let seqs: Vec<&[u8]> = group.iter().map(|s| s.seq).collect();
         scratch.located.find(opt, &index.fm, &index.refseq, &seqs);
         for (k, (s, w)) in group.iter().zip(w).enumerate() {
             let after = if !paired { "' <=====\n" } else if (from + k) & 1 == 0 { "'/1 <=====\n" } else { "'/2 <=====\n" };
-            debug_name("=====> Processing read '", &s.name, after);
-            w.regions = align_read(opt, index, &s.seq, k, scratch);
+            debug_name("=====> Processing read '", s.name, after);
+            w.regions = align_read(opt, index, s.seq, k, scratch);
+            w.place = pair::place(opt, &w.regions);
         }
     });
     if paired {
         let pes = match job.pes {
             Some(pes) => pes,
-            None => pair::estimate(opt, index.refseq.l_pac, &mut work.iter().map(|w| &w.regions[..])),
+            None => pair::estimate(opt, index.refseq.l_pac, &mut work.iter().map(|w| w.place)),
         };
         let pes = &pes;
         // 一组里的 mate rescue 一起算
-        let starts = groups(&reads[..reads.len() & !1], 64, 20000, true);
+        let starts = groups(&reads[..reads.len() & !1], 256, 40000, true);
         sched::for_each_group(scratch, &mut work, &starts, |scratch, from, w| {
-            let Scratch { rescues, align, .. } = scratch;
+            let Scratch { rescues, align, sam, .. } = scratch;
             let group = &reads[from..from + w.len()];
             rescues.clear();
             for (s, w) in group.chunks_exact(2).zip(w.chunks_exact(2)) {
-                rescues.add(target, pes, [s[0], s[1]], [&w[0].regions, &w[1].regions], &mut align.rseq);
+                rescues.add(target, pes, [&s[0], &s[1]], [&w[0].regions, &w[1].regions], &mut align.rseq);
             }
             rescues.run(opt, &mut align.ksw);
+            let mut text = spare.map(|s| s.take(room(group)));
             for (i, (s, w)) in group.chunks_exact(2).zip(w.chunks_exact_mut(2)).enumerate() {
-                debug_name("=====> Finalizing read pair '", &s[0].name, "' <=====\n");
+                debug_name("=====> Finalizing read pair '", s[0].name, "' <=====\n");
                 let (w0, w1) = w.split_at_mut(1);
                 let (w0, w1) = (&mut w0[0], &mut w1[0]);
                 let id = (done >> 1) as u64 + (from / 2 + i) as u64;
                 let regions = [&mut w0.regions, &mut w1.regions];
-                let sam = [&mut w0.sam, &mut w1.sam];
-                pair::finish_pair(target, pes, id, [s[0], s[1]], regions, sam, &mut rescues.plans[i], align);
+                let [sam0, sam1] = &mut *sam;
+                pair::finish_pair(target, pes, id, [&s[0], &s[1]], regions, [&mut *sam0, &mut *sam1], &mut rescues.plans[i], &rescues.windows, align);
                 w0.regions = Vec::new();
                 w1.regions = Vec::new();
+                hand_over(sam0, text.as_mut().unwrap_or(&mut w0.sam));
+                hand_over(sam1, text.as_mut().unwrap_or(&mut w1.sam));
             }
-            if !w.is_empty() {
-                tidy(w, join);
+            if let (Some(text), Some(first)) = (text, w.first_mut()) {
+                first.sam = text;
             }
         });
     } else {
         sched::for_each_group(scratch, &mut work, &groups(reads, 64, 10000, false), |scratch, from, w| {
+            let Scratch { align, sam, .. } = scratch;
+            let sam = &mut sam[0];
+            let mut text = spare.map(|s| s.take(room(&reads[from..from + w.len()])));
             for (i, w) in w.iter_mut().enumerate() {
                 let i = from + i;
-                debug_name("=====> Finalizing read '", &reads[i].name, "' <=====\n");
+                debug_name("=====> Finalizing read '", reads[i].name, "' <=====\n");
                 region::mark_primary(opt, &mut w.regions[..], done + i as i64);
                 if opt.has(opts::F_PRIMARY5) {
                     region::reorder_primary5(opt, &mut w.regions[..]);
                 }
-                sam::write_read(target, &mut w.sam, reads[i], &w.regions, 0, None, &mut scratch.align);
+                sam::write_read(target, sam, &reads[i], &w.regions, 0, None, align);
                 w.regions = Vec::new();
+                hand_over(sam, text.as_mut().unwrap_or(&mut w.sam));
             }
-            if !w.is_empty() {
-                tidy(w, join);
+            if let (Some(text), Some(first)) = (text, w.first_mut()) {
+                first.sam = text;
             }
         });
     }
@@ -208,10 +233,10 @@ fn classify(reads: &[Read]) -> [Vec<usize>; 2] {
 }
 
 /// 计算一批，返回依次要输出的文本
-fn compute(job: &Job, reads: &[Read], done: i64, scratch: &mut [Scratch]) -> Vec<Vec<u8>> {
+fn compute(job: &Job, batch: &Batch, done: i64, scratch: &mut [Scratch], spare: &Spare) -> Vec<Vec<u8>> {
+    let reads = &batch.reads()[..];
     if !job.opt.has(opts::F_SMARTPE) {
-        let all: Vec<&Read> = reads.iter().collect();
-        return process(job, job.opt, &all, done, scratch, true).into_iter().map(|w| w.sam).collect();
+        return process(job, job.opt, reads, done, scratch, Some(spare)).into_iter().map(|w| w.sam).collect();
     }
     let groups = classify(reads);
     if out::verbose() >= 3 {
@@ -226,8 +251,8 @@ fn compute(job: &Job, reads: &[Read], done: i64, scratch: &mut [Scratch]) -> Vec
         }
         let mut opt = *job.opt;
         opt.flag = opt.flag & !opts::F_PE | flag;
-        let group: Vec<&Read> = ids.iter().map(|&i| &reads[i]).collect();
-        for (w, &i) in process(job, &opt, &group, done, scratch, false).into_iter().zip(ids) {
+        let group: Vec<Read> = ids.iter().map(|&i| reads[i]).collect();
+        for (w, &i) in process(job, &opt, &group, done, scratch, None).into_iter().zip(ids) {
             sam[i] = w.sam;
         }
         done += ids.len() as i64;
@@ -235,13 +260,12 @@ fn compute(job: &Job, reads: &[Read], done: i64, scratch: &mut [Scratch]) -> Vec
     sam
 }
 
-/// 写出并释放算完的一批
-fn write_out(finished: Option<(Vec<Read>, Vec<Vec<u8>>)>) {
-    if let Some((_, texts)) = finished {
-        for text in texts.iter().filter(|t| !t.is_empty()) {
-            out::write(text);
-        }
+/// 写出一批的文本，缓冲收回
+fn write_out(texts: Vec<Vec<u8>>, spare: &Spare) {
+    for text in texts.iter().filter(|t| !t.is_empty()) {
+        out::write(text);
     }
+    spare.give_back(texts);
 }
 
 /// 输入文件和读入的进度
@@ -254,23 +278,19 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
-    /// 下一批。空的表示有一个线程退出了
-    fn next(&mut self, job: &Job) -> Vec<Read> {
-        let mut reads = seqio::read_batch(job.chunk_size, self.first, self.second.as_deref_mut());
-        if reads.is_empty() {
+    /// 读下一批。空的表示有一个线程退出了
+    fn next(&mut self, job: &Job, batch: &mut Batch) {
+        seqio::read_batch(job.chunk_size, self.first, self.second.as_deref_mut(), batch);
+        if batch.is_empty() {
             self.workers -= 1;
-            return reads;
+            return;
         }
         if !job.copy_comment {
-            for r in reads.iter_mut() {
-                r.comment = Vec::new();
-            }
+            batch.drop_comments();
         }
         if out::verbose() >= 3 {
-            let size: usize = reads.iter().map(|r| r.seq.len()).sum();
-            eprintln!("[M::process] read {} sequences ({} bp)...", reads.len(), size);
+            eprintln!("[M::process] read {} sequences ({} bp)...", batch.len(), batch.bases());
         }
-        reads
     }
 }
 
@@ -279,41 +299,43 @@ pub fn run(job: &Job, first: &mut Reader, second: Option<&mut Reader>) {
     let mut scratch: Vec<Scratch> = Vec::new();
     scratch.resize_with(job.opt.n_threads as usize, Scratch::new);
     let mut input = Input { first, second, workers: if job.serial { 1 } else { 2 } };
+    let spare = &Spare(Mutex::new(Vec::new()));
     let mut done = 0i64;
-    let mut reads = Vec::new();
+    let (mut batch, mut next) = (Batch::new(), Batch::new());
     // 算完还没有写出的一批
-    let mut finished = None;
+    let mut finished = Vec::new();
     loop {
-        if reads.is_empty() {
+        if batch.is_empty() {
+            write_out(std::mem::take(&mut finished), spare);
             if input.workers == 0 {
-                write_out(finished);
                 return;
             }
-            write_out(finished.take());
-            reads = input.next(job);
+            input.next(job, &mut batch);
             continue;
         }
-        let (texts, next) = if input.workers == 1 {
-            write_out(finished.take());
-            (compute(job, &reads, done, &mut scratch), Vec::new())
+        next.clear();
+        if input.workers == 1 {
+            write_out(std::mem::take(&mut finished), spare);
+            finished = compute(job, &batch, done, &mut scratch, spare);
         } else {
-            let (input, finished) = (&mut input, finished.take());
+            let (input, next, texts) = (&mut input, &mut next, std::mem::take(&mut finished));
             out::set_writing(true);
-            std::thread::scope(|s| {
+            finished = std::thread::scope(|s| {
                 let moving = s.spawn(move || {
-                    write_out(finished);
+                    write_out(texts, spare);
                     out::set_writing(false);
-                    input.next(job)
+                    input.next(job, next);
                 });
-                let texts = compute(job, &reads, done, &mut scratch);
-                (texts, moving.join().unwrap())
-            })
-        };
-        done += reads.len() as i64;
-        finished = Some((std::mem::replace(&mut reads, next), texts));
+                let texts = compute(job, &batch, done, &mut scratch, spare);
+                moving.join().unwrap();
+                texts
+            });
+        }
+        done += batch.len() as i64;
+        std::mem::swap(&mut batch, &mut next);
         if out::debugging() {
             // 调试信息和 SAM 写在同一处，要保持先后
-            write_out(finished.take());
+            write_out(std::mem::take(&mut finished), spare);
         }
     }
 }

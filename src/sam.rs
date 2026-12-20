@@ -1,11 +1,12 @@
 //! 从比对区域到 SAM 文本：bwamem.c 的 mem_reg2aln、mem_aln2sam、mem_reg2sam，
 //! 以及 bwamem_extra.c 的 mem_gen_alt（XA 标签）。
 
+use crate::bytes;
 use crate::cigar;
 use crate::cnum::put_int;
 use crate::mathx::c_int;
 use crate::opts::{self, MemOpt};
-use crate::out::{base_char, debug};
+use crate::out::debug;
 use crate::refseq::RefSeq;
 use crate::region::{self, Region};
 use crate::scratch::AlignBuf;
@@ -80,7 +81,7 @@ pub fn to_aln(t: &Target, query: &[u8], region: Option<&Region>, buf: &mut Align
     let (mut last_sc, mut tries) = (-(1 << 30), 0);
     let found = loop {
         w2 = w2.min(opt.w << 2);
-        let Some(found) = cigar::trace(opt, refseq, w2, &part, rb, re, buf) else {
+        let Some(found) = cigar::trace(opt, refseq, w2, ar.truesc, &part, rb, re, buf) else {
             panic!("[mem_reg2aln] invalid alignment region");
         };
         debug!("* Final alignment: w2={}, global_sc={}, local_sc={}\n", w2, found.score, ar.truesc);
@@ -197,7 +198,7 @@ pub fn write_record(t: &Target, out: &mut Vec<u8>, s: &Read, list: &[Aln], which
     }
 
     out.reserve(s.name.len() + 2 * s.seq.len() + 64);
-    out.extend_from_slice(&s.name);
+    out.extend_from_slice(s.name);
     out.push(b'\t');
     put_int(out, ((flag & 0xffff) | if flag & 0x10000 != 0 { 0x100 } else { 0 }) as i64);
     out.push(b'\t');
@@ -254,15 +255,7 @@ pub fn write_record(t: &Target, out: &mut Vec<u8>, s: &Read, list: &[Aln], which
             }
         }
         let bases = if qb < qe { &s.seq[qb..qe] } else { &[][..] };
-        if is_rev {
-            for &c in bases.iter().rev() {
-                out.push(b"TGCAN\0"[c as usize]);
-            }
-        } else {
-            for &c in bases {
-                out.push(base_char(c));
-            }
-        }
+        bytes::spell(bases, if is_rev { b"TGCAN\0\0\0\0\0\0\0\0\0\0\0" } else { b"ACGTN\0\0\0\0\0\0\0\0\0\0\0" }, is_rev, out);
         out.push(b'\t');
         if s.qual.is_empty() {
             out.push(b'*');
@@ -330,7 +323,7 @@ pub fn write_record(t: &Target, out: &mut Vec<u8>, s: &Read, list: &[Aln], which
     }
     if !s.comment.is_empty() {
         out.push(b'\t');
-        out.extend_from_slice(seqio::until_nul(&s.comment));
+        out.extend_from_slice(seqio::until_nul(s.comment));
     }
     if opt.has(opts::F_REF_HDR) && rid >= 0 && !contigs[rid as usize].anno.is_empty() {
         out.extend_from_slice(b"\tXR:Z:");
@@ -399,7 +392,7 @@ pub fn write_read(
     buf: &mut AlignBuf,
 ) {
     let opt = t.opt;
-    let mut xa = if opt.has(opts::F_ALL) { Vec::new() } else { alternatives(t, a, &s.seq, buf) };
+    let mut xa = if opt.has(opts::F_ALL) { Vec::new() } else { alternatives(t, a, s.seq, buf) };
     let mut list: Vec<Aln> = Vec::new();
     for (k, p) in a.iter().enumerate() {
         if p.score < opt.min_out_score {
@@ -413,7 +406,7 @@ pub fn write_read(
                 continue;
             }
         }
-        let mut q = to_aln(t, &s.seq, Some(p), buf);
+        let mut q = to_aln(t, s.seq, Some(p), buf);
         if k < xa.len() {
             q.xa = std::mem::take(&mut xa[k]);
         }
@@ -432,7 +425,7 @@ pub fn write_read(
         list.push(q);
     }
     if list.is_empty() {
-        let mut unmapped = to_aln(t, &s.seq, None, buf);
+        let mut unmapped = to_aln(t, s.seq, None, buf);
         unmapped.flag |= extra_flag;
         list.push(unmapped);
     }

@@ -1,5 +1,6 @@
 //! bwa.c 的 bwa_gen_cigar2：已知两端时求全局比对、CIGAR、NM 和 MD。
 
+use crate::bytes;
 use crate::cnum::put_int;
 use crate::ksw;
 use crate::mathx::c_int;
@@ -19,13 +20,16 @@ pub struct Traced {
 /// 只求得分
 pub fn score(opt: &MemOpt, refseq: &RefSeq, w: i32, query: &[u8], rb: i64, re: i64, buf: &mut AlignBuf) -> Option<i32> {
     prepare(refseq, query, rb, re, buf)?;
-    Some(align(opt, w, buf, None))
+    Some(align(opt, w, None, buf, None))
 }
 
-pub fn trace(opt: &MemOpt, refseq: &RefSeq, w: i32, query: &[u8], rb: i64, re: i64, buf: &mut AlignBuf) -> Option<Traced> {
+/// `expected` 是估计的得分，只影响快慢
+pub fn trace(
+    opt: &MemOpt, refseq: &RefSeq, w: i32, expected: i32, query: &[u8], rb: i64, re: i64, buf: &mut AlignBuf,
+) -> Option<Traced> {
     prepare(refseq, query, rb, re, buf)?;
     let mut cigar = Vec::new();
-    let score = align(opt, w, buf, Some(&mut cigar));
+    let score = align(opt, w, Some(expected), buf, Some(&mut cigar));
     let (query, rseq) = (&buf.rev_query[..], &buf.rseq[..]);
 
     let names = if rb < refseq.l_pac { b"ACGTN" } else { b"TGCAN" };
@@ -35,16 +39,19 @@ pub fn trace(opt: &MemOpt, refseq: &RefSeq, w: i32, query: &[u8], rb: i64, re: i
         let len = (c >> 4) as usize;
         match c & 0xf {
             0 => {
-                for i in 0..len {
-                    let t = rseq[y + i];
-                    if query[x + i] != t {
-                        put_int(&mut md, same);
-                        md.push(names[t as usize]);
-                        mismatches += 1;
-                        same = 0;
-                    } else {
-                        same += 1;
+                let (q, r) = (&query[x..x + len], &rseq[y..y + len]);
+                let mut start = 0;
+                loop {
+                    let i = bytes::mismatch(q, r, start);
+                    same += (i - start) as i64;
+                    if i == len {
+                        break;
                     }
+                    put_int(&mut md, same);
+                    md.push(names[r[i] as usize]);
+                    mismatches += 1;
+                    same = 0;
+                    start = i + 1;
                 }
                 x += len;
                 y += len;
@@ -92,18 +99,24 @@ fn prepare(refseq: &RefSeq, query: &[u8], rb: i64, re: i64, buf: &mut AlignBuf) 
     Some(())
 }
 
-fn align(opt: &MemOpt, limit: i32, buf: &mut AlignBuf, cigar: Option<&mut Vec<u32>>) -> i32 {
+fn align(opt: &MemOpt, limit: i32, expected: Option<i32>, buf: &mut AlignBuf, cigar: Option<&mut Vec<u32>>) -> i32 {
     let (query, rseq) = (&buf.rev_query[..], &buf.rseq[..]);
     let (l_query, rlen) = (query.len() as i32, rseq.len() as i32);
     if l_query == rlen && limit == 0 {
         if let Some(cigar) = cigar {
             cigar.push((l_query as u32) << 4);
         }
-        let mut score = 0;
-        for (&q, &r) in query.iter().zip(rseq) {
-            score += opt.mat[r as usize * 5 + q as usize] as i32;
+        // 参考序列里没有 N，所以相同的都是匹配
+        let (mut score, mut start) = (0, 0);
+        loop {
+            let i = bytes::mismatch(query, rseq, start);
+            score += (i - start) as i32 * opt.mat[0] as i32;
+            if i == query.len() {
+                return score;
+            }
+            score += opt.mat[rseq[i] as usize * 5 + query[i] as usize] as i32;
+            start = i + 1;
         }
-        return score;
     }
     let half = ((l_query + 1) >> 1) * opt.mat[0] as i32;
     let max_ins = c_int((half - opt.o_ins) as f64 / opt.e_ins as f64 + 1.0);
@@ -117,5 +130,5 @@ fn align(opt: &MemOpt, limit: i32, buf: &mut AlignBuf, cigar: Option<&mut Vec<u3
         debug_bases("* Global ref:   ", rseq);
         debug_bases("* Global query: ", query);
     }
-    ksw::global(&mut buf.ksw, opt, query, rseq, w, cigar)
+    ksw::global(&mut buf.ksw, opt, query, rseq, w, expected, cigar)
 }

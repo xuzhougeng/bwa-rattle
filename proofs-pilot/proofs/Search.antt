@@ -1,0 +1,56 @@
+-- 逐对位置的查找不会漏掉公共的 k 长串。
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, has_some
+from Rattle.rescue_bound.specs use Called, Shared, occurs, shares, starts_same
+from RattleGenerated.Prelude use
+    List, [], drop, false, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+starts : (word one other : List ℕ) → Called word → starts_same (length word) (word ++ one) (word ++ other) ≡ true
+starts [] one other _ = refl
+starts (x ∷ word) one other (known, rest) = grind_qf (starts word one other rest)
+
+occurs-here : (k : ℕ) (one target : List ℕ) → starts_same k one target ≡ true → occurs k one target ≡ true
+occurs-here k one [] h = h
+occurs-here k one (t ∷ ts) h = grind_qf
+
+occurs-later : (k : ℕ) (one before rest : List ℕ)
+    → starts_same k one rest ≡ true
+    → occurs k one (before ++ rest) ≡ true
+occurs-later k one [] rest h = occurs-here k one rest h
+occurs-later k one (x ∷ before) rest h = grind_qf (occurs-later k one before rest h)
+
+shares-here : (k : ℕ) (query target : List ℕ) → occurs k query target ≡ true → shares k query target ≡ true
+shares-here k [] target h = h
+shares-here k (q ∷ qs) target h = grind_qf
+
+shares-later : (k : ℕ) (before rest target : List ℕ)
+    → occurs k rest target ≡ true
+    → shares k (before ++ rest) target ≡ true
+shares-later k [] rest target h = shares-here k rest target h
+shares-later k (x ∷ before) rest target h = grind_qf (shares-later k before rest target h)
+
+pub found : (k : ℕ) (query target : List ℕ) → Shared k query target → shares k query target ≡ true
+found k query target (word, long, called, (b, a, one), (d, c, other)) =
+    let begins = subst (λ n. starts_same n (word ++ a) (word ++ c) ≡ true) long (starts word a c called) in
+    subst (λ q. shares k q target ≡ true) one
+      (shares-later k b (word ++ a) target
+        (subst (λ t. occurs k (word ++ a) t ≡ true) other (occurs-later k (word ++ a) d (word ++ c) begins)))
+
+-- 两个循环各走一步
+pub occurs-next : (k : ℕ) (one target : List ℕ) (j : ℕ)
+    → j < length target
+    → starts_same k one (drop j target) ≡ false
+    → occurs k one (drop (j + 1) target) ≡ occurs k one (drop j target)
+occurs-next k one target j inside miss =
+    let item = has_some target j inside in
+    grind_qf (drop_next target j item.1)
+
+pub shares-next : (k : ℕ) (query target : List ℕ) (i : ℕ)
+    → i < length query
+    → occurs k (drop i query) target ≡ false
+    → shares k (drop (i + 1) query) target ≡ shares k (drop i query) target
+shares-next k query target i inside miss =
+    let item = has_some query i inside in
+    grind_qf (drop_next query i item.1)

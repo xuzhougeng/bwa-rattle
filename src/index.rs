@@ -21,16 +21,19 @@ fn infer_prefix(hint: &str) -> Option<String> {
     None
 }
 
+/// 找不到时报错
+pub fn locate(hint: &[u8]) -> Option<String> {
+    let found = infer_prefix(&String::from_utf8_lossy(hint));
+    if found.is_none() && out::verbose() >= 1 {
+        eprintln!("[E::bwa_idx_load_from_disk] fail to locate the index files");
+    }
+    found
+}
+
 impl Index {
-    pub fn load(hint: &[u8], n_threads: usize) -> Option<Index> {
-        let hint = String::from_utf8_lossy(hint).into_owned();
-        let Some(prefix) = infer_prefix(&hint) else {
-            if out::verbose() >= 1 {
-                eprintln!("[E::bwa_idx_load_from_disk] fail to locate the index files");
-            }
-            return None;
-        };
-        let fm = FmIndex::load(&prefix, n_threads);
+    pub fn load(hint: &[u8], n_threads: usize, min_seed_len: i32) -> Option<Index> {
+        let prefix = locate(hint)?;
+        let fm = FmIndex::load(&prefix, n_threads, true, min_seed_len.max(1) as usize);
         let refseq = RefSeq::load(&prefix);
         if out::verbose() >= 3 {
             let n = refseq.contigs.iter().filter(|c| c.is_alt).count();

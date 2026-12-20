@@ -1,0 +1,219 @@
+-- 命题的数学部分，不提任何生成的目标。
+--
+-- 记 M = a(k - 1)。对每个格子，设 r 是以它结尾的对角线上连续匹配的长度，
+-- u 是到这一行这一列为止两条序列里 N 的个数，则
+--     H ≤ a r + M u，  E ≤ M u，  F ≤ M u。
+-- 没有公共的 k 长串时 r ≤ k - 1，于是 H ≤ M (u + 1)。
+
+from Prim.Native.Nat use suc, zero
+from Rattle.rescue_bound.specs use
+    Called, Shared, Strict, blank, cell, gap, highest, paired, row, rows, score, top, unknown
+from Rattle.rescue_bound.types use Cell, Scoring
+from RattleGenerated.Prelude use
+    List, [], cond, eqb, inl, inr, length, ltb, max, refl, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from native.List use length-reverse
+from native.Nat use max-le, mul-add, mul-le-mul_left
+from std.List use append_assoc, reverse, reverse-append, reverse-cons
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 两个倒着写的前缀，末尾连续匹配的长度
+abbrev pub run : List ℕ → List ℕ → ℕ
+run [] _ = 0
+run (x ∷ xs) [] = 0
+run (x ∷ xs) (y ∷ ys) = cond (eqb x y && ltb x 4) (suc (run xs ys)) 0
+
+-- 一段至少 k 长的连续匹配里有一个公共的 k 长串
+pub record Split (k : ℕ) (xs ys : List ℕ) : Type 0 where
+  pub word : List ℕ
+  pub long : length word ≡ k
+  pub called : Called word
+  pub left : List ℕ
+  pub right : List ℕ
+  pub one : xs ≡ word ++ left
+  pub other : ys ≡ word ++ right
+
+pub split : (k : ℕ) (xs ys : List ℕ) → k ≤ run xs ys → Split k xs ys
+split zero xs ys _ =
+    record { word = []; long = refl; called = tt; left = xs; right = ys; one = refl; other = refl }
+split (suc k) [] ys h = absurd omega
+split (suc k) (x ∷ xs) [] h = absurd omega
+split (suc k) (x ∷ xs) (y ∷ ys) h =
+    let same : x ≡ y = grind_qf in
+    let known : x < 4 = grind_qf in
+    let less : k ≤ run xs ys = grind_qf in
+    let rest = split k xs ys less in
+    record {
+      word = x ∷ rest.word;
+      long = ap suc rest.long;
+      called = (known, rest.called);
+      left = rest.left;
+      right = rest.right;
+      one = ap (λ l. x ∷ l) rest.one;
+      other = cc (same, rest.other);
+    }
+
+called-append : (xs ys : List ℕ) → Called xs → Called ys → Called (xs ++ ys)
+called-append [] ys _ h = h
+called-append (x ∷ xs) ys (known, g) h = (known, called-append xs ys g h)
+
+called-reverse : (xs : List ℕ) → Called xs → Called (reverse xs)
+called-reverse [] h = h
+called-reverse (x ∷ xs) (known, h) =
+    subst Called (sym (reverse-cons x xs)) (called-append (reverse xs) [ x ] (called-reverse xs h) (known, tt))
+
+next : (x : ℕ) (xs rest : List ℕ) → reverse (x ∷ xs) ++ rest ≡ reverse xs ++ (x ∷ rest)
+next x xs rest = ap (λ l. l ++ rest) (reverse-cons x xs) ∙ append_assoc (reverse xs) [ x ] rest
+
+placed : (word left xs rest all : List ℕ)
+    → xs ≡ word ++ left
+    → reverse xs ++ rest ≡ all
+    → reverse left ++ (reverse word ++ rest) ≡ all
+placed word left xs rest all e whole =
+    sym (append_assoc (reverse left) (reverse word) rest)
+    ∙ ap (λ l. l ++ rest) (sym (reverse-append word left) ∙ ap reverse (sym e))
+    ∙ whole
+
+-- 各对前缀的末尾都没有长过 limit 的匹配
+abbrev pub Short : ℕ → (query target : List ℕ) → Type 0
+Short limit query target =
+    (xs qs ys ts : List ℕ) → reverse xs ++ qs ≡ query → reverse ys ++ ts ≡ target → run xs ys ≤ limit
+
+pub short : (k : ℕ) (query target : List ℕ) → (Shared k query target → ⊥) → Short (k - 1) query target
+short k query target apart xs qs ys ts one other =
+    let cases : (run xs ys ≤ k - 1) ⊎ (k ≤ run xs ys) = omega in
+    elim cases [
+      | inl fine ↦ fine
+      | inr long ↦
+        let it = split k xs ys long in
+        absurd (apart
+          (reverse it.word, length-reverse it.word ∙ it.long, called-reverse it.word it.called,
+           (reverse it.left, qs, placed it.word it.left xs qs query it.one one),
+           (reverse it.right, ts, placed it.word it.right ys ts target it.other other)))
+    ]
+
+-- 前缀里的 N 不比整条多
+unknown-prefix : (xs rest : List ℕ) → unknown (reverse xs ++ rest) ≡ unknown xs + unknown rest
+unknown-prefix [] rest = omega
+unknown-prefix (x ∷ xs) rest = omega (ap unknown (next x xs rest), unknown-prefix xs (x ∷ rest))
+
+unknown-le : (xs rest all : List ℕ) → reverse xs ++ rest ≡ all → unknown xs ≤ unknown all
+unknown-le xs rest all e = omega (unknown-prefix xs rest, ap unknown e)
+
+-- E 和 F 的上界：到这里为止的 N 每个放行 M 分
+abbrev pub allowed : Scoring → ℕ → (xs ys : List ℕ) → ℕ
+allowed s limit xs ys = s.a * limit * (unknown xs + unknown ys)
+
+abbrev pub reach : Scoring → ℕ → (xs ys : List ℕ) → ℕ
+reach s limit xs ys = s.a * run xs ys + allowed s limit xs ys
+
+allowed-more : (s : Scoring) (limit q t : ℕ) (xs ys : List ℕ)
+    → (allowed s limit xs (t ∷ ys) ≤ allowed s limit (q ∷ xs) (t ∷ ys))
+      × (allowed s limit (q ∷ xs) ys ≤ allowed s limit (q ∷ xs) (t ∷ ys))
+allowed-more s limit q t xs ys =
+    (mul-le-mul_left (s.a * limit) omega, mul-le-mul_left (s.a * limit) omega)
+
+paired-ok : (s : Scoring) (limit diagonal q t : ℕ) (xs ys : List ℕ)
+    → s.a * limit ≤ s.b
+    → run xs ys ≤ limit
+    → diagonal ≤ reach s limit xs ys
+    → paired s diagonal q t ≤ reach s limit (q ∷ xs) (t ∷ ys)
+paired-ok s limit diagonal q t xs ys strict less known =
+    let full = mul-le-mul_left s.a less in
+    grind only (full, strict, known)
+
+pub gap-ok : (h old start extend most : ℕ) → h ≤ start + extend + most → old ≤ most → gap h old start extend ≤ most
+gap-ok h old start extend most high low = max-le omega omega
+
+-- 一行的不变量：ys 是倒着写的目标前缀，xs 是倒着写的查询前缀，cells 从 qs 的第一列起
+abbrev pub Good : Scoring → (limit : ℕ) (ys xs qs : List ℕ) → List Cell → Type 0
+Good s limit ys xs [] [] = ⊤
+Good s limit ys xs [] (c ∷ cells) = ⊥
+Good s limit ys xs (q ∷ qs) [] = ⊤
+Good s limit ys xs (q ∷ qs) (c ∷ cells) =
+    (c.h ≤ reach s limit (q ∷ xs) ys) × (c.e ≤ allowed s limit (q ∷ xs) ys) × Good s limit ys (q ∷ xs) qs cells
+
+blank-good : (s : Scoring) (limit : ℕ) (xs qs : List ℕ) → Good s limit [] xs qs (blank qs)
+blank-good s limit xs [] = tt
+blank-good s limit xs (q ∷ qs) = (omega, omega, blank-good s limit (q ∷ xs) qs)
+
+row-good : (s : Scoring) (k : ℕ) (query target : List ℕ)
+    → Strict s k
+    → Short (k - 1) query target
+    → (t : ℕ) (ys ts : List ℕ)
+    → reverse (t ∷ ys) ++ ts ≡ target
+    → (xs qs : List ℕ)
+    → reverse xs ++ qs ≡ query
+    → (cells : List Cell)
+    → Good s (k - 1) ys xs qs cells
+    → (diagonal f : ℕ)
+    → diagonal ≤ reach s (k - 1) xs ys
+    → f ≤ allowed s (k - 1) xs (t ∷ ys)
+    → Good s (k - 1) (t ∷ ys) xs qs (row s t qs cells diagonal f)
+row-good s k query target strict apart t ys ts below xs [] left cells good diagonal f high low = tt
+row-good s k query target strict apart t ys ts below xs (q ∷ qs) left [] good diagonal f high low = tt
+row-good s k query target strict apart t ys ts below xs (q ∷ qs) left (up ∷ cells) good diagonal f high low =
+    let before = apart xs (q ∷ qs) ys (t ∷ ts) left (sym (next t ys ts) ∙ below) in
+    let here = apart (q ∷ xs) qs (t ∷ ys) ts (next q xs qs ∙ left) below in
+    let more = allowed-more s (k - 1) q t xs ys in
+    let full = mul-le-mul_left s.a here in
+    let f_low : f ≤ allowed s (k - 1) (q ∷ xs) (t ∷ ys) = omega only (low, more.0) in
+    let e_low : up.e ≤ allowed s (k - 1) (q ∷ xs) (t ∷ ys) = omega only (good.1, more.1) in
+    let h_high : top s t q up diagonal f ≤ reach s (k - 1) (q ∷ xs) (t ∷ ys) =
+      max-le (paired-ok s (k - 1) diagonal q t xs ys strict.0 before high) (max-le omega omega) in
+    (h_high,
+     gap-ok _ up.e s.o_del s.e_del _ (omega only (h_high, full, strict.1)) e_low,
+     row-good s k query target strict apart t ys ts below (q ∷ xs) qs (next q xs qs ∙ left) cells good.2 up.h _
+       good.0 (gap-ok _ f s.o_ins s.e_ins _ (omega only (h_high, full, strict.2)) f_low))
+
+-- 命题里的上界
+abbrev pub bound : Scoring → ℕ → (query target : List ℕ) → ℕ
+bound s limit query target = s.a * limit * (unknown query + unknown target + 1)
+
+highest-good : (s : Scoring) (limit : ℕ) (query target ys ts : List ℕ)
+    → Short limit query target
+    → reverse ys ++ ts ≡ target
+    → (xs qs : List ℕ)
+    → reverse xs ++ qs ≡ query
+    → (cells : List Cell)
+    → Good s limit ys xs qs cells
+    → (best : ℕ)
+    → best ≤ bound s limit query target
+    → highest cells best ≤ bound s limit query target
+highest-good s limit query target ys ts apart below xs [] left [] good best low = low
+highest-good s limit query target ys ts apart below xs [] left (c ∷ cells) good best low = absurd good
+highest-good s limit query target ys ts apart below xs (q ∷ qs) left [] good best low = low
+highest-good s limit query target ys ts apart below xs (q ∷ qs) left (c ∷ cells) good best low =
+    let inside = next q xs qs ∙ left in
+    let full = mul-le-mul_left s.a (apart (q ∷ xs) qs ys ts inside below) in
+    let some_unknown : unknown (q ∷ xs) + unknown ys ≤ unknown query + unknown target =
+      omega only (unknown-le (q ∷ xs) qs query inside, unknown-le ys ts target below) in
+    let all = mul-le-mul_left (s.a * limit) some_unknown in
+    highest-good s limit query target ys ts apart below (q ∷ xs) qs inside cells good.2 _
+      (max-le low (omega only (good.0, full, all)))
+
+rows-good : (s : Scoring) (k : ℕ) (query target : List ℕ)
+    → Strict s k
+    → Short (k - 1) query target
+    → (ys ts : List ℕ)
+    → reverse ys ++ ts ≡ target
+    → (cells : List Cell)
+    → Good s (k - 1) ys [] query cells
+    → (best : ℕ)
+    → best ≤ bound s (k - 1) query target
+    → rows s query ts cells best ≤ bound s (k - 1) query target
+rows-good s k query target strict apart ys [] below cells good best low = low
+rows-good s k query target strict apart ys (t ∷ ts) below cells good best low =
+    let inside = next t ys ts ∙ below in
+    let after = row-good s k query target strict apart t ys ts inside [] query refl cells good 0 0 omega omega in
+    rows-good s k query target strict apart (t ∷ ys) ts inside _ after _
+      (highest-good s (k - 1) query target (t ∷ ys) ts apart inside [] query refl _ after best low)
+
+-- 命题
+pub score-bound : (s : Scoring) (k : ℕ) (query target : List ℕ)
+    → Strict s k
+    → (Shared k query target → ⊥)
+    → score s query target ≤ s.a * (k - 1) * (unknown query + unknown target + 1)
+score-bound s k query target strict apart =
+    rows-good s k query target strict (short k query target apart) [] target refl (blank query)
+      (blank-good s (k - 1) [] query) 0 omega

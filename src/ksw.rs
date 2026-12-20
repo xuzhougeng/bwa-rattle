@@ -10,8 +10,10 @@
 use std::simd::prelude::*;
 
 use crate::banded;
+use crate::bytes;
 use crate::diag;
 use crate::flock;
+use crate::scout::{self, Course, Scout, Strip, Verdict};
 use crate::mathx::c_int;
 use crate::opts::MemOpt;
 use crate::slim;
@@ -40,6 +42,7 @@ pub struct KswBuf {
     bytes: Rows<u8x32>,
     words: Rows<i16x16>,
     flock: flock::Space,
+    scout: Scout,
 }
 
 /// 向量化延伸和全局比对的两行得分和几行草稿
@@ -72,6 +75,7 @@ impl KswBuf {
             bytes: Rows::new(),
             words: Rows::new(),
             flock: flock::Space::new(),
+            scout: Scout::new(),
         }
     }
 }
@@ -113,7 +117,14 @@ pub fn extend(
     if let Some(x) = extend_diagonal(opt, query, target, w, h0) {
         return x;
     }
-    if let Some(x) = extend_slim(buf, opt, query, target, w, end_bonus, h0) {
+    let over = match course(buf, opt, query, target, w, end_bonus, h0) {
+        Course::Straight([score, end, gscore]) => {
+            return Extension { score, qle: end, tle: end, gtle: query.len() as i32, gscore, max_off: 0 };
+        }
+        Course::Banded(over) => over,
+        Course::Unknown => 0,
+    };
+    if let Some(x) = extend_slim(buf, opt, query, target, w, end_bonus, h0, over) {
         return x;
     }
     if let Some(x) = extend_diag(buf, opt, query, target, w, end_bonus, h0, give_up) {
@@ -140,10 +151,24 @@ pub fn extend_diagonal(opt: &MemOpt, query: &[u8], target: &[u8], w: i32, h0: i3
     if best <= 0 || h0 as i64 + qlen as i64 * best as i64 > i32::MAX as i64 / 2 {
         return None;
     }
+    if limit <= 0 || (0..4).any(|c| opt.mat[c * 6] as i32 != best) {
+        return None;
+    }
     let (mut h, mut loss) = (h0, 0);
     let (mut max, mut at) = (h0, 0);
-    for (i, (&q, &t)) in query.iter().zip(target).enumerate() {
-        let s = opt.mat[t as usize * 5 + (q & 7) as usize] as i32;
+    let target = &target[..qlen];
+    let mut start = 0;
+    loop {
+        // 一串匹配，然后一个错配
+        let i = bytes::mismatch(query, target, start);
+        h += (i - start) as i32 * best;
+        if h > max {
+            (max, at) = (h, i);
+        }
+        if i == qlen {
+            break;
+        }
+        let s = opt.mat[target[i] as usize * 5 + (query[i] & 7) as usize] as i32;
         loss += best - s;
         h += s;
         if loss >= limit || h <= 0 {
@@ -152,8 +177,40 @@ pub fn extend_diagonal(opt: &MemOpt, query: &[u8], target: &[u8], w: i32, h0: i3
         if h > max {
             (max, at) = (h, i + 1);
         }
+        start = i + 1;
     }
     Some(Extension { score: max, qle: at as i32, tle: at as i32, gtle: qlen as i32, gscore: h, max_off: 0 })
+}
+
+/// 先侦察一遍，看最优路径是不是不离开主对角线，或者不会走远
+pub fn course(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8], w: i32, end_bonus: i32, h0: i32) -> Course {
+    let costs = [opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
+    if h0 <= 0 || w < 0 || target.len() < query.len() || costs.iter().any(|&c| c < 0 || c > 100) || h0 > 1 << 20 {
+        return Course::Unknown;
+    }
+    // 查询比带宽长，而第一行的初值在带外还没有降到 0：C 可能读到这些初值
+    let w = narrowed(opt, query.len() as i32, w, end_bonus);
+    if query.len() as i32 > w + 1 && h0 as i64 - (opt.o_ins + opt.e_ins) as i64 - opt.e_ins as i64 * w as i64 > 0 {
+        return Course::Unknown;
+    }
+    if !plain(opt) {
+        return Course::Unknown;
+    }
+    // 更远的行到不了
+    let target = &target[..target.len().min(query.len() + w as usize + 1)];
+    buf.scout.course(scout_costs(opt), query, target, h0, opt.zdrop, end_bonus)
+}
+
+fn scout_costs(opt: &MemOpt) -> scout::Costs {
+    scout::Costs { a: opt.a, b: opt.b, open: opt.o_del.min(opt.o_ins), extend: opt.e_del.min(opt.e_ins) }
+}
+
+/// 得分矩阵是不是匹配 a、错配 -b、遇到 N 为 -1
+fn plain(opt: &MemOpt) -> bool {
+    opt.mat[..25].iter().enumerate().all(|(i, &s)| {
+        let (x, y) = (i / 5, i % 5);
+        s as i32 == if x == 4 || y == 4 { -1 } else if x == y { opt.a } else { -opt.b }
+    })
 }
 
 /// 带宽过大时收窄
@@ -173,6 +230,7 @@ pub fn extend_slim(
     w: i32,
     end_bonus: i32,
     h0: i32,
+    over: i32,
 ) -> Option<Extension> {
     let best = max_score(opt);
     let bias = -(opt.mat.iter().map(|&s| s as i32).min().unwrap().min(0));
@@ -197,7 +255,7 @@ pub fn extend_slim(
     buf.codes.resize(slim::MARGIN, slim::PADDING);
     buf.codes.extend(query.iter().map(|&q| q & 7));
     buf.codes.resize(query.len() + 2 * slim::MARGIN, slim::PADDING);
-    let r = slim::extend(&buf.codes, target, &opt.mat, costs, best, bias, h0)?;
+    let r = slim::extend(&buf.codes, target, &opt.mat, costs, best, bias, h0, over, end_bonus)?;
     Some(Extension { score: r[0], qle: r[1], tle: r[2], gtle: r[3], gscore: r[4], max_off: r[5] })
 }
 
@@ -457,12 +515,43 @@ pub fn global(
     query: &[u8],
     target: &[u8],
     w: i32,
+    expected: Option<i32>,
     mut cigar: Option<&mut Vec<u32>>,
 ) -> i32 {
+    if let Some(near) = expected.and_then(|score| global_band(opt, query.len(), target.len(), score)) {
+        // 省不了多少就不试
+        if near + near / 4 + 4 < w {
+            if let Some(score) = global_wide(buf, opt, query, target, near, cigar.as_deref_mut()) {
+                if global_band(opt, query.len(), target.len(), score).is_some_and(|enough| enough <= near) {
+                    return score;
+                }
+            }
+        }
+    }
     match global_wide(buf, opt, query, target, w, cigar.as_deref_mut()) {
         Some(score) => score,
         None => global_scalar(buf, opt, query, target, w, cigar),
     }
+}
+
+/// 得分不低于 `score` 的全局比对离主对角线最多多远。最优的比对都在带内时，回溯路上每一格选中的和并列的来路都是准确的，
+/// 没选中的只会更低，所以带再宽，得分和路径也不变。
+///
+/// 两条序列长度差 D，走到这个范围以外 d 格的比对，两个方向的空位都有，长度至少是 d 和 D + d，匹配最多 较短的长度 - d 个。
+fn global_band(opt: &MemOpt, qlen: usize, tlen: usize, score: i32) -> Option<i32> {
+    let costs = [opt.a, opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
+    if costs.iter().any(|&c| c < 0 || c > 1000) || qlen.max(tlen) > 1 << 17 || score < -(1 << 29) {
+        return None;
+    }
+    let best = max_score(opt);
+    let each = best + opt.e_del + opt.e_ins;
+    if best < 0 || each < 1 {
+        return None;
+    }
+    let longer = if tlen > qlen { opt.e_del } else { opt.e_ins };
+    let diff = qlen.abs_diff(tlen) as i32;
+    let spare = qlen.min(tlen) as i32 * best - opt.o_del - opt.o_ins - longer * diff - score;
+    Some(diff + spare.max(0) / each)
 }
 
 /// 用 16 位或 32 位车道的全局比对；参数超出它们的范围时返回 None
@@ -679,24 +768,131 @@ pub struct Local {
     pub qb: i32,
 }
 
+/// `Local::score2` 取这个值表示还没有算，要用时调用 `second_best`
+pub const LATER: i32 = -2;
 pub const NO_LOCAL: Local = Local { score: 0, te: -1, qe: -1, score2: -1, te2: -1, tb: -1, qb: -1 };
 /// 凑够这么多件才值得并排做
 const MIN_FLOCK: usize = 14;
 /// 大于任何 16 位得分，相当于不设阈值
 const NEVER: i32 = 0x10000;
+/// 带状比对先在强对角线两边各多做几条
+const TRY: i32 = 4;
+/// 并排做一组的额外开销，折合成每行多少格
+const OVERHEAD: i32 = 16;
 
 /// ksw_align2：对每一对（查询，目标）做局部比对，结果依次放进 `out`。`min_sub` 是记录次优得分的下限，
-/// 主得分低于它时不求起点，其余字段也没有意义。
+/// 主得分低于它时不求起点，其余字段也没有意义。score2 可能是 LATER，这时 te2 没有意义。
 /// 查询短到得分不会超过 250 的用 8 位得分，其余用 16 位，与 mem_matesw 相同。目标里不能有 N。
 pub fn align_many(buf: &mut KswBuf, opt: &MemOpt, pairs: &[(&[u8], &[u8])], min_sub: i32, out: &mut Vec<Local>) {
     out.clear();
     out.resize(pairs.len(), NO_LOCAL);
-    let narrow: Vec<bool> = pairs.iter().map(|p| (p.0.len() as i32).wrapping_mul(opt.a) < 250).collect();
-    let jobs: Vec<Job> = pairs.iter().map(|p| Job { query: p.0, target: p.1, end: NEVER }).collect();
-    striped(buf, opt, &jobs, &narrow, min_sub, out);
+    let narrow: Vec<bool> = pairs.iter().map(|p| is_narrow(opt, p.0)).collect();
+    // 先侦察，定不下来的才做动态规划
+    let (mut whole, mut again) = (Vec::new(), Vec::new());
+    let (mut strips, mut lines): (Vec<(usize, Strip)>, Vec<(i32, i32, i32)>) = (Vec::new(), Vec::new());
+    let (costs, plain) = (scout_costs(opt), plain(opt));
+    let (mut last, mut ready) = ((0, 0), false);
+    for (i, &(query, target)) in pairs.iter().enumerate() {
+        if last != (query.as_ptr() as usize, query.len()) {
+            last = (query.as_ptr() as usize, query.len());
+            // 8 位得分会饱和的也不行
+            let fits = narrow[i] && query.len() as i32 * opt.a + opt.b.max(1) < 255;
+            ready = plain && fits && min_sub > costs.open && costs.open <= 100 && buf.scout.prepare(costs, query);
+        }
+        if !ready {
+            whole.push(i);
+            continue;
+        }
+        buf.reference.clear();
+        buf.reference.extend_from_slice(target);
+        buf.reference.resize(target.len() + 32, 0);
+        match buf.scout.probe(&buf.reference[..target.len()], min_sub) {
+            Verdict::Below => {}
+            Verdict::Solved(f) => {
+                out[i] = Local { score: f.score, te: f.te, qe: f.qe, score2: LATER, te2: -1, tb: f.tb, qb: f.qb };
+            }
+            Verdict::Unsure(f) => {
+                out[i] = Local { score: f.score, te: f.te, qe: f.qe, score2: LATER, ..NO_LOCAL };
+                strips.extend(buf.scout.strips.iter().map(|&strip| (i, strip)));
+                lines.push((f.score, buf.scout.lines.0, buf.scout.lines.1));
+                again.push(i);
+            }
+        }
+    }
+    // 整件做的，次优得分一并求出
+    let jobs: Vec<Job> = whole.iter().map(|&i| Job { query: pairs[i].0, target: pairs[i].1, end: NEVER }).collect();
+    let some: Vec<bool> = whole.iter().map(|&i| narrow[i]).collect();
+    let mut found = vec![NO_LOCAL; whole.len()];
+    striped(buf, opt, &jobs, &some, min_sub, true, &mut found);
+    for (&i, r) in whole.iter().zip(&found) {
+        out[i] = *r;
+    }
+    // 只做几片对角线的。先在每片两边各多做几条，拿到的得分多半足以说明更远的不必做
+    let mut todo: Vec<(usize, (i32, i32))> = Vec::new();
+    for (k, &(i, strip)) in strips.iter().enumerate() {
+        if let Some(far) = strip.reach(out[i].score.max(min_sub)) {
+            todo.push((k, strip.widened(far.min(TRY))));
+        }
+    }
+    let mut results = vec![NO_LOCAL; strips.len()];
+    let mut turn = 0;
+    while !todo.is_empty() {
+        let jobs: Vec<Job> = todo.iter().map(|&(k, _)| pairs[strips[k].0]).map(|(query, target)| Job { query, target, end: NEVER }).collect();
+        let bands: Vec<(i32, i32)> = todo.iter().map(|&(_, band)| band).collect();
+        found.clear();
+        found.resize(todo.len(), NO_LOCAL);
+        banded(buf, opt, &jobs, &bands, &mut found);
+        for (&(k, _), r) in todo.iter().zip(&found) {
+            results[k] = *r;
+            let old = &mut out[strips[k].0];
+            old.score = old.score.max(r.score);
+        }
+        todo.clear();
+        if turn == 0 {
+            for (k, &(i, strip)) in strips.iter().enumerate() {
+                match strip.reach(out[i].score.max(min_sub)) {
+                    Some(far) if far > TRY => todo.push((k, strip.widened(far))),
+                    _ => {}
+                }
+            }
+        }
+        turn += 1;
+    }
+    for (&i, &(score, ..)) in again.iter().zip(&lines) {
+        // 没有空位的不够高
+        if out[i].score > score {
+            (out[i].te, out[i].qe) = (i32::MAX, i32::MAX);
+        }
+    }
+    for (&(i, _), r) in strips.iter().zip(&results) {
+        let old = &mut out[i];
+        if r.score == old.score && (r.te, r.qe) < (old.te, old.qe) {
+            (old.te, old.qe) = (r.te, r.qe);
+        }
+    }
+    // 求起点也只要看这几片
+    let mut hulls: Vec<Option<(i32, i32)>> = Vec::with_capacity(again.len() + whole.len());
+    let mut at = 0;
+    for (&i, &(score, low, high)) in again.iter().zip(&lines) {
+        let goal = out[i].score;
+        let mut hull = if goal == score { (low, high) } else { (i32::MAX, i32::MIN) };
+        while at < strips.len() && strips[at].0 == i {
+            let strip = strips[at].1;
+            at += 1;
+            if let Some(far) = strip.reach(goal) {
+                let (low, high) = strip.widened(far);
+                hull = (hull.0.min(low), hull.1.max(high));
+            }
+        }
+        if goal >= min_sub {
+            hulls.push(Some(hull));
+        }
+    }
+    again.extend_from_slice(&whole);
+    again.retain(|&i| out[i].score >= min_sub);
+    hulls.resize(again.len(), None);
 
     // 把两条序列到终点为止的部分反过来再比一次，终点就是原来的起点
-    let again: Vec<usize> = (0..pairs.len()).filter(|&i| out[i].score >= min_sub).collect();
     let mut pool: Vec<u8> = Vec::with_capacity(again.iter().map(|&i| pairs[i].0.len() + pairs[i].1.len()).sum());
     let mut spans = Vec::with_capacity(again.len());
     for &i in &again {
@@ -709,14 +905,36 @@ pub fn align_many(buf: &mut KswBuf, opt: &MemOpt, pairs: &[(&[u8], &[u8])], min_
         pool.extend_from_slice(tail);
         spans.push((from, mid, pool.len()));
     }
-    let jobs: Vec<Job> = again
-        .iter()
-        .zip(&spans)
-        .map(|(&i, &(from, mid, to))| Job { query: &pool[from..mid], target: &pool[mid..to], end: out[i].score & 0xffff })
-        .collect();
-    let narrow: Vec<bool> = again.iter().map(|&i| narrow[i]).collect();
+    let job = |k: usize| {
+        let (i, (from, mid, to)) = (again[k], spans[k]);
+        Job { query: &pool[from..mid], target: &pool[mid..to], end: out[i].score & 0xffff }
+    };
     let mut found = vec![NO_LOCAL; again.len()];
-    striped(buf, opt, &jobs, &narrow, NEVER, &mut found);
+    let near: Vec<usize> = (0..again.len()).filter(|&k| hulls[k].is_some()).collect();
+    if !near.is_empty() {
+        let (mut jobs, mut bands) = (Vec::with_capacity(near.len()), Vec::with_capacity(near.len()));
+        for &k in &near {
+            let (Job { query, target, end }, r, (low, high)) = (job(k), &out[again[k]], hulls[k].unwrap());
+            jobs.push(Job { query, target: &target[..(r.te + 1) as usize], end });
+            bands.push((r.te - r.qe - high, r.te - r.qe - low));
+        }
+        let mut some = vec![NO_LOCAL; near.len()];
+        banded(buf, opt, &jobs, &bands, &mut some);
+        for (&k, r) in near.iter().zip(&some) {
+            found[k] = *r;
+        }
+    }
+    // 没有限定范围的，和在终点以前没有达到原来得分的
+    let rest: Vec<usize> = (0..again.len()).filter(|&k| hulls[k].is_none() || found[k].score < out[again[k]].score).collect();
+    if !rest.is_empty() {
+        let jobs: Vec<Job> = rest.iter().map(|&k| job(k)).collect();
+        let narrow: Vec<bool> = rest.iter().map(|&k| narrow[again[k]]).collect();
+        let mut some = vec![NO_LOCAL; rest.len()];
+        striped(buf, opt, &jobs, &narrow, NEVER, false, &mut some);
+        for (&k, r) in rest.iter().zip(&some) {
+            found[k] = *r;
+        }
+    }
     for (&i, rr) in again.iter().zip(&found) {
         let r = &mut out[i];
         if r.score == rr.score {
@@ -726,15 +944,81 @@ pub fn align_many(buf: &mut KswBuf, opt: &MemOpt, pairs: &[(&[u8], &[u8])], min_
     }
 }
 
+/// 只在给出的对角线范围里做比对，求得分和终点，见 `flock::banded`。都是侦察过的，参数合用，得分用 8 位
+fn banded(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], bands: &[(i32, i32)], out: &mut [Local]) {
+    let s = Scoring { mat: &opt.mat, top: max_score(opt), o_del: opt.o_del, e_del: opt.e_del, o_ins: opt.o_ins, e_ins: opt.e_ins };
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_unstable_by_key(|&i| (bands[i].1 - bands[i].0, jobs[i].query.len()));
+    let (mut now, mut some, mut found): (Vec<Job>, Vec<(i32, i32)>, Vec<Local>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rest = Vec::new();
+    for group in order.chunks(flock::LANES) {
+        // 并排做时，每行的格子数由最宽的决定；单做时一行要 查询长 / 16 个向量。让最宽的几件单做，使总数最小
+        let mut together = 0;
+        let mut alone: i32 = group.iter().map(|&i| jobs[i].query.len() as i32 / 16 + 2).sum();
+        let mut least = alone;
+        for (n, &i) in group.iter().enumerate() {
+            alone -= jobs[i].query.len() as i32 / 16 + 2;
+            let cost = alone + bands[i].1 - bands[i].0 + 1 + OVERHEAD;
+            if cost < least {
+                (least, together) = (cost, n + 1);
+            }
+        }
+        let (group, wide) = group.split_at(together);
+        rest.extend_from_slice(wide);
+        if group.is_empty() {
+            continue;
+        }
+        found.clear();
+        found.resize(group.len(), NO_LOCAL);
+        some.clear();
+        some.extend(group.iter().map(|&i| bands[i]));
+        now.clear();
+        now.extend(group.iter().map(|&i| jobs[i]));
+        flock::banded(&mut buf.flock, s, opt.b.max(1), &now, &some, &mut found);
+        for (&i, r) in group.iter().zip(&found) {
+            out[i] = *r;
+        }
+    }
+    if rest.is_empty() {
+        return;
+    }
+    // 单做的算带经过的各行
+    now.clear();
+    let from = |i: usize| bands[i].0.max(0);
+    now.extend(rest.iter().map(|&i| {
+        let Job { query, target, end } = jobs[i];
+        let to = (bands[i].1 + query.len() as i32).min(target.len() as i32);
+        Job { query, target: &target[from(i) as usize..to as usize], end }
+    }));
+    found.clear();
+    found.resize(rest.len(), NO_LOCAL);
+    striped(buf, opt, &now, &vec![true; rest.len()], 1, false, &mut found);
+    for (&i, r) in rest.iter().zip(&found) {
+        out[i] = *r;
+        out[i].te += from(i);
+    }
+}
+
+fn is_narrow(opt: &MemOpt, query: &[u8]) -> bool {
+    (query.len() as i32).wrapping_mul(opt.a) < 250
+}
+
+/// 补算 `align_many` 留下的次优得分及其终点
+pub fn second_best(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8], min_sub: i32) -> (i32, i32) {
+    let mut r = [NO_LOCAL];
+    striped(buf, opt, &[Job { query, target, end: NEVER }], &[is_narrow(opt, query)], min_sub, true, &mut r);
+    (r[0].score2, r[0].te2)
+}
+
 /// 只求局部比对的得分，用 16 位
 pub fn local_score(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8]) -> i32 {
     let mut r = [NO_LOCAL];
-    striped(buf, opt, &[Job { query, target, end: NEVER }], &[false], NEVER, &mut r);
+    striped(buf, opt, &[Job { query, target, end: NEVER }], &[false], NEVER, false, &mut r);
     r[0].score
 }
 
-/// 把查询长度和得分位数相同的放在一起做
-fn striped(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], narrow: &[bool], min_score: i32, out: &mut [Local]) {
+/// 把查询长度和得分位数相同的放在一起做。得分低于 `min_score` 的只有得分可用；`second` 表示要不要次优得分
+fn striped(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], narrow: &[bool], min_score: i32, second: bool, out: &mut [Local]) {
     let s = Scoring {
         mat: &opt.mat,
         top: max_score(opt),
@@ -746,6 +1030,7 @@ fn striped(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], narrow: &[bool], min_sc
     let bias = -(opt.mat[..25].iter().map(|&s| s as i32).min().unwrap().min(0));
     let costs = [opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
     let fits = opt.a >= 1 && opt.b >= 0 && opt.o_ins > 0 && costs.iter().all(|&c| c >= 0 && c <= 100);
+    let recorded = if second { min_score } else { NEVER };
     let flocks = |i: usize| {
         let job = &jobs[i];
         fits
@@ -757,10 +1042,11 @@ fn striped(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], narrow: &[bool], min_sc
             && job.query.len() as i32 * opt.a + bias < 255
             && job.query.iter().all(|&c| c < 5)
     };
-    // 能并排做的排在前面：求起点时（给了 end）按要比的行数排，其余按查询长度
+    // 能并排做的排在前面：求起点时（给了 end）按要比的行数排，其余按查询长度和行数
     let kind = |i: usize| {
-        let order = if jobs[i].end < NEVER { -jobs[i].end } else { jobs[i].query.len() as i32 };
-        (!flocks(i), narrow[i], if flocks(i) { order } else { jobs[i].query.len() as i32 })
+        let length = jobs[i].query.len() as i32;
+        let order = if jobs[i].end < NEVER { (-jobs[i].end, 0) } else { (length, jobs[i].target.len()) };
+        (!flocks(i), narrow[i], if flocks(i) { order } else { (length, 0) })
     };
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     if (1..jobs.len()).any(|i| kind(i) != kind(0)) {
@@ -787,11 +1073,11 @@ fn striped(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], narrow: &[bool], min_sc
         found.clear();
         found.resize(n, NO_LOCAL);
         if together {
-            flock::local(&mut buf.flock, s, bias, &now, min_score, &mut found);
+            flock::local(&mut buf.flock, s, bias, &now, min_score, second, &mut found);
         } else if narrow[first] {
-            striped::local_u8(&mut buf.bytes, s, &now, min_score, &mut found);
+            striped::local_u8(&mut buf.bytes, s, &now, recorded, &mut found);
         } else {
-            striped::local_i16(&mut buf.words, s, &now, min_score, &mut found);
+            striped::local_i16(&mut buf.words, s, &now, recorded, &mut found);
         }
         for (&i, r) in group.iter().zip(&found) {
             out[i] = *r;

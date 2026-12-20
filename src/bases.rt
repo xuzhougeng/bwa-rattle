@@ -25,7 +25,7 @@ const fn table(reverse: bool) -> [u32; 256] {
 
 /// 双链坐标 p 处的碱基
 #[inline(always)]
-fn base(pac: *const u8, l_pac: u64, p: u64) -> u8 {
+pub fn base(pac: *const u8, l_pac: u64, p: u64) -> u8 {
     unsafe {
         if p < l_pac {
             *pac.add((p >> 2) as usize) >> ((!p & 3) << 1) & 3

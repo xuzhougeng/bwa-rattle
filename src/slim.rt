@@ -6,6 +6,8 @@
 //!     某行带内最高分严格大于 bound(r)，这行的最高分和位置就不受带外影响；
 //!     不大于时，只要 bound(r) 不超过已有的最高分、这行又不会触发 z-drop，这行也不影响结果。
 //!   - 最后一列同理，最终的 gscore 要严格大于 bound。
+//!   - 侦察过的延伸另有一个上界：走到带外的路径不超过到这一行为止的最高分加 `over`（负数）。它自己就不会改变最高分，
+//!     只要再看最后一列。
 //!   - C 每行只算到上一行最后一个非零格往右两格。非零格往右扩得比这快时两者可能不同，也放弃。
 //!   - 越过查询末尾的行只会越来越低，低到不能改变结果时就停。
 //!
@@ -36,8 +38,11 @@ fn higher(a: i32, b: i32) -> i32 {
 }
 
 /// `codes` 是两端各补了 MARGIN 个 PADDING 的查询。`best` 是打分矩阵的最高分，`bias` 使所有得分非负；
-/// 要求 h0 + 查询长 * best + bias 不超过 255，各罚分不超过 255，带宽不小于 REACH。
-pub fn extend(codes: &[u8], target: &[u8], mat: &[i8], costs: Costs, best: i32, bias: i32, h0: i32) -> Option<Answer> {
+/// 要求 h0 + 查询长 * best + bias 不超过 255，各罚分不超过 255，带宽不小于 REACH。`over` 不知道时是 0。
+/// gscore 不大于 score - bonus 时，它和 gtle 没有意义。
+pub fn extend(
+    codes: &[u8], target: &[u8], mat: &[i8], costs: Costs, best: i32, bias: i32, h0: i32, over: i32, bonus: i32,
+) -> Option<Answer> {
     let qlen = (codes.len() - 2 * MARGIN) as i32;
     let q = unsafe { codes.as_ptr().add(MARGIN - 15) };
     let zero = V::splat(0);
@@ -94,6 +99,7 @@ pub fn extend(codes: &[u8], target: &[u8], mat: &[i8], costs: Costs, best: i32, 
                 break;
             }
             if i >= qlen + 15 {
+                if over < 0 { break; }
                 return None;
             }
         }
@@ -152,8 +158,17 @@ pub fn extend(codes: &[u8], target: &[u8], mat: &[i8], costs: Costs, best: i32, 
         last = frontier;
 
         let bound = h0 + (if i + 1 < qlen { i + 1 } else { qlen }) * best - outside;
-        if m <= bound && (bound > max || (costs.zdrop > 0 && max - m > costs.zdrop)) {
-            return None;
+        if m <= bound {
+            if bound > max && over >= 0 {
+                return None;
+            }
+            if costs.zdrop > 0 && max - m > costs.zdrop {
+                // 带内的以后也到不了 max - bonus，就不必管 C 在哪一行停
+                if over < 0 && m + (qlen - i + 14) * best <= max - bonus {
+                    break;
+                }
+                return None;
+            }
         }
         let end = qlen - 1 - i + 15; // 最后一列在第几道
         if end < 32 {
@@ -183,7 +198,9 @@ pub fn extend(codes: &[u8], target: &[u8], mat: &[i8], costs: Costs, best: i32, 
         }
         i += 1;
     }
-    if gscore <= 0 || gscore <= top - outside {
+    let mut bound = top - outside;
+    if over < 0 && max + over < bound { bound = max + over; }
+    if gscore <= bound && (over >= 0 || bound > max - bonus) || gscore <= 0 && over >= 0 {
         return None;
     }
     Some([max, max_j + 1, max_i + 1, max_ie + 1, gscore, max_off])

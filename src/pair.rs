@@ -46,22 +46,36 @@ fn sub_score(opt: &MemOpt, r: &[Region]) -> i32 {
     opt.min_seed_len * opt.a
 }
 
-/// mem_pestat：从这一批的唯一配对估计插入片段分布。`regs` 里两端交错。
-pub fn estimate<'a, I: Iterator<Item = &'a [Region]>>(opt: &MemOpt, l_pac: i64, regs: &mut I) -> [InsertSize; 4] {
+/// 一条 read 的最佳比对在哪里，估计插入片段时用。没有比对或者不唯一时 `rid` 为 -1
+#[derive(Clone, Copy)]
+pub struct Place {
+    rid: i32,
+    rb: i64,
+}
+
+impl Default for Place {
+    fn default() -> Place {
+        Place { rid: -1, rb: 0 }
+    }
+}
+
+pub fn place(opt: &MemOpt, regions: &[Region]) -> Place {
+    if regions.is_empty() || sub_score(opt, regions) as f64 > MIN_RATIO * regions[0].score as f64 {
+        return Place::default();
+    }
+    Place { rid: regions[0].rid, rb: regions[0].rb }
+}
+
+/// mem_pestat：从这一批的唯一配对估计插入片段分布。`places` 里两端交错。
+pub fn estimate<I: Iterator<Item = Place>>(opt: &MemOpt, l_pac: i64, places: &mut I) -> [InsertSize; 4] {
     let mut pes = [InsertSize::default(); 4];
     let mut sizes: [Vec<u64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    while let Some(r0) = regs.next() {
-        let Some(r1) = regs.next() else { break };
-        if r0.is_empty() || r1.is_empty() {
+    while let Some(p0) = places.next() {
+        let Some(p1) = places.next() else { break };
+        if p0.rid < 0 || p0.rid != p1.rid {
             continue;
         }
-        if sub_score(opt, r0) as f64 > MIN_RATIO * r0[0].score as f64
-            || sub_score(opt, r1) as f64 > MIN_RATIO * r1[0].score as f64
-            || r0[0].rid != r1[0].rid
-        {
-            continue;
-        }
-        let (dir, size) = direction(l_pac, r0[0].rb, r1[0].rb);
+        let (dir, size) = direction(l_pac, p0.rb, p1.rb);
         if size != 0 && size <= opt.max_ins as i64 {
             sizes[dir].push(size as u64);
         }
@@ -185,7 +199,8 @@ fn settled(l_pac: i64, pes: &[InsertSize; 4], a: &Region, ma: &[Region]) -> [boo
 }
 
 /// 预先算好的一次比对：外层 None 表示没有预先算，内层 None 表示不用找
-type Ready = Option<Option<(Window, Local)>>;
+/// 末一项是它在 `Windows` 里的编号
+type Ready = Option<Option<(Window, Local, usize)>>;
 
 /// 一条 read 的各个区域要去找另一端的窗口
 #[derive(Default)]
@@ -201,21 +216,53 @@ pub struct Plan {
 /// 把一组里所有窗口一次比完（成批计算更快），再由 `finish_pair` 按原来的次序取用；用不上的结果就丢掉。
 pub struct Rescues {
     pub plans: Vec<[Plan; 2]>,
+    pub windows: Windows,
+    /// 每次比对：结果放在哪里（对、端、区域、方向），窗口
+    tasks: Vec<([usize; 4], Window)>,
+    out: Vec<Local>,
+}
+
+/// 一组里做过的各次比对的序列，留着补算次优得分
+pub struct Windows {
     /// 窗口的参考序列和要找的查询
     pool: Vec<u8>,
-    /// 每次比对：结果放在哪里（对、端、区域、方向），窗口，查询和目标在 `pool` 里的位置
-    tasks: Vec<([usize; 4], Window, (usize, usize), (usize, usize))>,
-    out: Vec<Local>,
+    /// 查询和目标在 `pool` 里的位置
+    spans: Vec<[(usize, usize); 2]>,
+}
+
+/// 没有补算次优得分的区域，`csub` 是这个值减去窗口的编号
+const PENDING: i32 = -2;
+
+impl Windows {
+    /// 第 i 次比对的查询和目标
+    fn get(&self, i: usize) -> (&[u8], &[u8]) {
+        let [query, target] = self.spans[i];
+        (&self.pool[query.0..query.1], &self.pool[target.0..target.1])
+    }
+
+    /// 要用到 `csub` 以前先补算
+    fn settle(&self, opt: &MemOpt, r: &mut Region, ksw: &mut KswBuf) {
+        if r.csub <= PENDING {
+            let (query, target) = self.get((PENDING - r.csub) as usize);
+            r.csub = ksw::second_best(ksw, opt, query, target, least_sub(opt)).0;
+        }
+    }
 }
 
 impl Rescues {
     pub fn new() -> Rescues {
-        Rescues { plans: Vec::new(), pool: Vec::new(), tasks: Vec::new(), out: Vec::new() }
+        Rescues {
+            plans: Vec::new(),
+            windows: Windows { pool: Vec::new(), spans: Vec::new() },
+            tasks: Vec::new(),
+            out: Vec::new(),
+        }
     }
 
     pub fn clear(&mut self) {
         self.plans.clear();
-        self.pool.clear();
+        self.windows.pool.clear();
+        self.windows.spans.clear();
         self.tasks.clear();
     }
 
@@ -248,7 +295,7 @@ impl Rescues {
                             row[r] = Some(None);
                             continue;
                         };
-                        let pool = &mut self.pool;
+                        let pool = &mut self.windows.pool;
                         let query = *queries[w.is_rev as usize].get_or_insert_with(|| {
                             let from = pool.len();
                             if w.is_rev {
@@ -260,7 +307,8 @@ impl Rescues {
                         });
                         let from = pool.len();
                         pool.extend_from_slice(rseq);
-                        self.tasks.push(([self.plans.len(), i, k, r], w, query, (from, pool.len())));
+                        self.windows.spans.push([query, (from, pool.len())]);
+                        self.tasks.push(([self.plans.len(), i, k, r], w));
                     }
                     plans[i].ready.push(row);
                 }
@@ -271,11 +319,10 @@ impl Rescues {
 
     /// 做完所有比对
     pub fn run(&mut self, opt: &MemOpt, ksw: &mut KswBuf) {
-        let pool = &self.pool;
-        let pairs: Vec<(&[u8], &[u8])> = self.tasks.iter().map(|t| (&pool[t.2.0..t.2.1], &pool[t.3.0..t.3.1])).collect();
+        let pairs: Vec<(&[u8], &[u8])> = (0..self.tasks.len()).map(|i| self.windows.get(i)).collect();
         ksw::align_many(ksw, opt, &pairs, least_sub(opt), &mut self.out);
-        for (([pair, i, k, r], w, _, _), aln) in self.tasks.drain(..).zip(&self.out) {
-            self.plans[pair][i].ready[k][r] = Some(Some((w, *aln)));
+        for (id, (([pair, i, k, r], w), aln)) in self.tasks.drain(..).zip(&self.out).enumerate() {
+            self.plans[pair][i].ready[k][r] = Some(Some((w, *aln, id)));
         }
     }
 }
@@ -314,10 +361,13 @@ fn rescue(
                     let query = if w.is_rev { &reversed[..] } else { ms };
                     let mut out = Vec::new();
                     ksw::align_many(&mut buf.ksw, opt, &[(query, &buf.rseq)], least_sub(opt), &mut out);
-                    (w, out[0])
+                    if out[0].score2 == ksw::LATER {
+                        out[0].score2 = ksw::second_best(&mut buf.ksw, opt, query, &buf.rseq, least_sub(opt)).0;
+                    }
+                    (w, out[0], 0)
                 }),
             };
-            if let Some((w, aln)) = result {
+            if let Some((w, aln, id)) = result {
                 if aln.score >= opt.min_seed_len && aln.qb >= 0 {
                     let mut b = Region::default();
                     b.rid = a.rid;
@@ -331,7 +381,7 @@ fn rescue(
                         (b.rb, b.re) = (tb, te);
                     }
                     b.score = aln.score;
-                    b.csub = aln.score2;
+                    b.csub = if aln.score2 == ksw::LATER { PENDING - id as i32 } else { aln.score2 };
                     b.secondary = -1;
                     b.seedcov = ((b.re - b.rb).min((b.qe - b.qb) as i64) >> 1) as i32;
                     let is_clean = clean.unwrap_or_else(|| region::is_clean(opt, ma, &mut order));
@@ -463,6 +513,7 @@ pub fn finish_pair(
     mut a: [&mut Vec<Region>; 2],
     sam: [&mut Vec<u8>; 2],
     plan: &mut [Plan; 2],
+    windows: &Windows,
     buf: &mut AlignBuf,
 ) {
     let (opt, refseq) = (t.opt, t.refseq);
@@ -478,15 +529,21 @@ pub fn finish_pair(
             region::reorder_primary5(opt, &mut a[i][..]);
         }
     }
+    // 次优得分只有主比对和选中的一对会用到；已经有一样好的次要比对时也不用
+    for a in a.iter_mut() {
+        for r in a.iter_mut().filter(|r| r.secondary < 0 && r.sub < r.score) {
+            windows.settle(opt, r, &mut buf.ksw);
+        }
+    }
     let [sam0, sam1] = sam;
-    if !paired(t, pes, id, s, &mut a, n_pri, &mut *sam0, &mut *sam1, buf) {
+    if !paired(t, pes, id, s, &mut a, n_pri, windows, &mut *sam0, &mut *sam1, buf) {
         unpaired(t, pes, s, &a, n_pri, sam0, sam1, buf);
     }
     if s[0].name != s[1].name {
         out::fatal(&format!(
             "[mem_sam_pe] paired reads have different names: \"{}\", \"{}\"\n",
-            String::from_utf8_lossy(&s[0].name),
-            String::from_utf8_lossy(&s[1].name)
+            String::from_utf8_lossy(s[0].name),
+            String::from_utf8_lossy(s[1].name)
         ));
     }
 }
@@ -499,6 +556,7 @@ fn paired(
     s: [&Read; 2],
     a: &mut [&mut Vec<Region>; 2],
     n_pri: [usize; 2],
+    windows: &Windows,
     sam0: &mut Vec<u8>,
     sam1: &mut Vec<u8>,
     buf: &mut AlignBuf,
@@ -533,6 +591,7 @@ fn paired(
     if best.score > score_un {
         for i in 0..2 {
             let c = &mut a[i][z[i]];
+            windows.settle(opt, c, &mut buf.ksw);
             let (parent, score, csub) = (c.secondary, c.score, c.csub);
             if parent >= 0 {
                 let sub = a[i][parent as usize].score;
@@ -568,13 +627,13 @@ fn paired(
     let mut xa = [Vec::new(), Vec::new()];
     if !opt.has(opts::F_ALL) {
         for i in 0..2 {
-            xa[i] = sam::alternatives(t, a[i], &s[i].seq, buf);
+            xa[i] = sam::alternatives(t, a[i], s[i].seq, buf);
         }
     }
     let mut list: [Vec<Aln>; 2] = [Vec::new(), Vec::new()];
     for i in 0..2 {
         let flag = 0x40 << i | extra_flag;
-        let mut h = sam::to_aln(t, &s[i].seq, Some(&a[i][z[i]]), buf);
+        let mut h = sam::to_aln(t, s[i].seq, Some(&a[i][z[i]]), buf);
         h.mapq = q_se[i] as u8;
         h.flag |= flag;
         if z[i] < xa[i].len() {
@@ -587,7 +646,7 @@ fn paired(
             if p.score < opt.min_out_score || p.secondary >= 0 || !p.is_alt {
                 continue;
             }
-            let mut g = sam::to_aln(t, &s[i].seq, Some(p), buf);
+            let mut g = sam::to_aln(t, s[i].seq, Some(p), buf);
             g.flag |= 0x800 | flag;
             if n_pri[i] < xa[i].len() {
                 g.xa = std::mem::take(&mut xa[i][n_pri[i]]);
@@ -626,7 +685,7 @@ fn unpaired(
                 which = Some(&r[n_pri[i]]);
             }
         }
-        h[i] = sam::to_aln(t, &s[i].seq, which, buf);
+        h[i] = sam::to_aln(t, s[i].seq, which, buf);
     }
     let mut extra_flag = 1;
     if !opt.has(opts::F_NOPAIRING) && h[0].rid == h[1].rid && h[0].rid >= 0 {

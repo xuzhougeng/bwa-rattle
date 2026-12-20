@@ -17,14 +17,20 @@
 //!
 //! 计算内核是没有运行时检查的 .rt 文件，布局和算法都与 C 不同，结果相同：
 //!   rank      BWT 计数和后缀数组查询    mems  种子搜索，由 `fmindex` 和 `seed` 调用
-//!   slim、wide  ksw_extend2    banded  ksw_global2    striped  ksw_align2，由 `ksw` 调用
-//!   bases     2-bit 参考序列的解压和比较
+//!   bases     2-bit 参考序列的解压和比较    bytes  文本里找字节、碱基字符换编码
+//!   overlap   链与链、种子与区域的逐个比较，由 `chain` 和 `extend` 调用
+//!   shelf     排好序的链，由 `chain` 调用；键重复时改用 `btree`
+//!   以下由 `ksw` 调用：
+//!   scout     数短词命中，证明不必做动态规划，或者只需做哪几条对角线
+//!   slim、diag、wide  ksw_extend2 的窄带、反对角线、整行向量版
+//!   banded    ksw_global2    striped、flock  ksw_align2 的单条和成批版
 //! 照搬 C 的写法留在 `ksw`（*_scalar）、`ksw_plain`、`seed` 和 `fmindex_plain` 里，
 //! `kernel_test`（scripts/test_kernels.sh）用随机输入逐项对拍。
 
 mod banded;
 mod bases;
 mod btree;
+mod bytes;
 mod chain;
 mod cigar;
 mod cli;
@@ -43,6 +49,7 @@ mod mathx;
 mod mems;
 mod opts;
 mod out;
+mod overlap;
 mod pair;
 mod popen;
 mod rank;
@@ -53,6 +60,8 @@ mod sched;
 mod scratch;
 mod seed;
 mod seqio;
+mod shelf;
+mod scout;
 mod slim;
 mod striped;
 mod wide;

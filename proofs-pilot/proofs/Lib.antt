@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bound
+pub mod Rows
+pub mod Search
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rescue_bound.crate.needs use
+    bounded_score-returns-clause-bound-goal, can_skip-returns-goal, occurs-loop-j-preserved-goal, row-loop-j-preserved-goal, score-loop-t-init-goal,
+    score-loop-t-preserved-goal, score-row-cells-requires-clause-small-goal,
+    shares-loop-i-preserved-goal, shares-returns-goal
+from Rattle.rescue_bound.crate.proofs.Bound use bound, score-bound
+from Rattle.rescue_bound.crate.proofs.Search use found, occurs-next, shares-next
+from Rattle.rescue_bound.specs use Below, Strict, cell, row, unknown
+from Rattle.rescue_bound.crate.proofs.Rows use
+    below-at, below-more, blank-below, length-blank, length-row, row-below, row-step
+from RattleGenerated.Prelude use [], Some, drop, false, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le
+from native.Nat use mul-le-mul_left, mul-suc
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, drop_next, drop_of_length-le)
+
+pub row-loop-j-preserved {𝓁} : row-loop-j-preserved-goal {𝓁}
+row-loop-j-preserved known =
+    let now = known.loop-j in
+    let a = known.args in
+    let step = row-step a.s a.t a.query.now a.above.now now.j now.diagonal now.f known.element-query.is known.element-above.is in
+    let up_small = below-at _ a.above.now now.j known.requires.small known.element-above.is in
+    (grind_qf only (step, now.invariant.0, known.push.ensures.value, known.paired.ensures.value, known.max.ensures.value,
+       known.max-h.ensures.value, known.gap.ensures.value, known.gap-f.ensures.value, known.j.is,
+       append_assoc now.out [ cell known.max-h.result known.gap.result ]
+         (row a.s a.t (drop (now.j + 1) a.query.now) (drop (now.j + 1) a.above.now) known.element-above.value.h
+            known.gap-f.result)),
+     omega only (known.j.is, known.loop-j-test.is, known.len.ensures.value),
+     omega only (up_small, known.requires.room))
+
+pub score-loop-t-init {𝓁} : score-loop-t-init-goal {𝓁}
+score-loop-t-init known =
+    let made = known.blank-cells.ensures.value in
+    let items = known.into_iter.ensures.value in
+    (grind_qf only (made, items), ap length made ∙ length-blank _, grind_qf only (items),
+     subst (Below _) (sym made) (blank-below _ _))
+
+pub score-row-cells-requires-clause-small {𝓁} : score-row-cells-requires-clause-small-goal {𝓁}
+score-row-cells-requires-clause-small known = 
+    let now = known.loop-t in
+    let a = known.args in
+    let nonempty : 0 < length now.t-iterator = grind_qf in
+    let left : length a.target.now - length now.t-iterator + 1 ≤ length a.target.now =
+      omega only (nonempty, now.invariant.2) in
+    let product = mul-le-mul_left a.s.a left in
+    subst (Below _) (sym known.deref.ensures.value)
+      (below-more _ _ now.cells (omega only (product, known.requires.room)) now.invariant.3)
+
+pub score-loop-t-preserved {𝓁} : score-loop-t-preserved-goal {𝓁}
+score-loop-t-preserved known = 
+    let now = known.loop-t in
+    let a = known.args in
+    let t = known.in-Some.field-0.now in
+    let taken : now.t-iterator ≡ t ∷ known.borrow-next.new = grind_qf in
+    let made : known.row-cells.result ≡ row a.s t a.query.now now.cells 0 0 =
+      known.row-cells.ensures.value ∙ ap (λ l. row a.s t a.query.now l 0 0) known.deref.ensures.value in
+    let one_less : length now.t-iterator ≡ length known.borrow-next.new + 1 = grind_qf only (taken) in
+    let same : a.s.a * (length a.target.now - length now.t-iterator) + a.s.a
+        ≡ a.s.a * (length a.target.now - length known.borrow-next.new) =
+      sym (mul-suc a.s.a _) ∙ ap (λ n. a.s.a * n) (omega only (one_less, now.invariant.2)) in
+    (grind_qf only (now.invariant.0, taken, made, known.highest-best.ensures.value, known.deref-2.ensures.value),
+     ap length made ∙ length-row a.s t a.query.now now.cells 0 0 now.invariant.1,
+     omega only (one_less, now.invariant.2),
+     subst (Below _) (sym made)
+       (subst (λ n. Below n (row a.s t a.query.now now.cells 0 0)) same
+         (row-below a.s t _ a.query.now now.cells 0 0 now.invariant.3 omega omega)))
+
+pub bounded_score-returns-clause-bound {𝓁} : bounded_score-returns-clause-bound-goal {𝓁}
+bounded_score-returns-clause-bound known =
+    let a = known.args in
+    subst (λ n. n ≤ bound a.s (a.k - 1) a.query.now a.target.now) (sym known.score.ensures.value)
+      (score-bound a.s a.k a.query.now a.target.now known.requires.strict known.requires.apart)
+
+pub occurs-loop-j-preserved {𝓁} : occurs-loop-j-preserved-goal {𝓁}
+occurs-loop-j-preserved known = grind_qf (occurs-next known.args.k known.args.one.now known.args.target.now known.loop-j.j)
+
+pub shares-loop-i-preserved {𝓁} : shares-loop-i-preserved-goal {𝓁}
+shares-loop-i-preserved known = grind_qf (shares-next known.args.k known.args.query.now known.args.target.now known.loop-i.i)
+
+pub shares-returns {𝓁} : shares-returns-goal {𝓁}
+shares-returns known empty shared =
+    let a = known.args in
+    let past : length a.query.now ≤ known.loop-i.i =
+      omega only (known.loop-i-test.is, known.len.ensures.value) in
+    grind_qf (found a.k a.query.now a.target.now shared, drop_of_length-le a.query.now past)
+
+pub can_skip-returns {𝓁} : can_skip-returns-goal {𝓁}
+can_skip-returns known skipped =
+    let a = known.args in
+    let none : known.shares.result ≡ false = grind_qf in
+    let strict : Strict a.s a.k = (omega only (known.most.is, known.if-most-b.is), omega only (known.most.is, known.if-most-o_del.is),
+      omega only (known.most.is, known.if-most-o_ins.is)) in
+    let bounded = score-bound a.s a.k a.query.now a.target.now strict (known.shares.ensures.value none) in
+    let total : a.s.a * (a.k - 1) * (unknown a.query.now + unknown a.target.now + 1) ≡ known.most.result * known.pieces.result =
+      grind_qf only (known.most.is, known.pieces.is, known.unknown.ensures.value, known.unknown-2.ensures.value) in
+    omega only (bounded, total, known.if-most-least.is)

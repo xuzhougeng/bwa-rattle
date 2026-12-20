@@ -54,7 +54,7 @@ unsafe fn put(v: *mut V, lane: usize, x: u8) {
 /// 要求：查询长 * 最高分 + 最低分的绝对值小于 255；开空位的罚分大于 0；序列都不空；目标里没有 N。
 /// 给了 `end` 的要么到达它，得到 score、te、qe，要么只有 score 可用；没给的，得分低于 `min_score` 时也只有 score
 /// 可用，而且各件的查询要一样长。
-pub fn local(space: &mut Space, s: Scoring<'_>, bias: i32, jobs: &[Job<'_>], min_score: i32, out: &mut [Local]) {
+pub fn local(space: &mut Space, s: Scoring<'_>, bias: i32, jobs: &[Job<'_>], min_score: i32, second: bool, out: &mut [Local]) {
     let zero = V::splat(0);
     let (mut columns, mut rows) = (0usize, 0usize);
     let mut l = 0usize;
@@ -246,7 +246,7 @@ pub fn local(space: &mut Space, s: Scoring<'_>, bias: i32, jobs: &[Job<'_>], min
         let mut i = 0usize;
         while unsafe { *column.add(i * LANES) } != score { i += 1; }
         r.te = i as i32;
-        if min_score <= 255 {
+        if second && min_score <= 255 {
             space.best.clear();
             i = 0;
             while i < jobs[l].target.len() {
@@ -258,6 +258,157 @@ pub fn local(space: &mut Space, s: Scoring<'_>, bias: i32, jobs: &[Job<'_>], min
             }
             striped::runner_up(&space.best, s.top, r);
         }
+        l += 1;
+    }
+}
+
+/// 只算 i - j 在 `bands` 给出的范围（两端都算）里的格子，其余当作 0；每件至少要有一格在带内。
+/// 别的要求和 `local` 相同，查询里也不能有 N，长度可以不同。没到 `end` 的只有 score 可用。
+///
+/// 各件错开放：第 r 行、第 c 道格子在每件里都是带内从左数第 c - r 格。
+pub fn banded(space: &mut Space, s: Scoring<'_>, bias: i32, jobs: &[Job<'_>], bands: &[(i32, i32)], out: &mut [Local]) {
+    let zero = V::splat(0);
+    let all = V::splat(255);
+    let (mut width, mut rows) = (0usize, 0usize);
+    // 每件从目标的哪一行开始，查询往右挪多少
+    let mut starts = [(0i32, 0i32); LANES];
+    let mut l = 0usize;
+    while l < jobs.len() {
+        let (qlen, tlen) = (jobs[l].query.len() as i32, jobs[l].target.len() as i32);
+        let (low, high) = bands[l];
+        let low = if low > 1 - qlen { low } else { 1 - qlen };
+        let high = if high < tlen - 1 { high } else { tlen - 1 };
+        let from = if low > 0 { low } else { 0 };
+        let to = if qlen + high < tlen { qlen + high } else { tlen };
+        starts[l] = (from, high - from);
+        if (high - low + 1) as usize > width { width = (high - low + 1) as usize; }
+        if (to - from) as usize > rows { rows = (to - from) as usize; }
+        l += 1;
+    }
+    let columns = rows + width;
+    space.codes.clear();
+    space.codes.resize(columns, V::splat(7));
+    space.inside.clear();
+    space.inside.resize(columns, all);
+    space.targets.clear();
+    space.targets.resize(rows, V::splat(6));
+    space.e.clear();
+    space.e.resize(columns, zero);
+    space.h[0].clear();
+    space.h[0].resize(columns, zero);
+    space.h[1].clear();
+    space.h[1].resize(columns, zero);
+    let (codes, inside) = (space.codes.as_mut_ptr(), space.inside.as_mut_ptr());
+    let (targets, es) = (space.targets.as_mut_ptr(), space.e.as_mut_ptr());
+    let (mut above, mut now) = (space.h[0].as_mut_ptr(), space.h[1].as_mut_ptr());
+
+    let mut ends = [255u8; LANES];
+    let mut live = [0u8; LANES];
+    l = 0;
+    while l < jobs.len() {
+        let (query, target) = (jobs[l].query, jobs[l].target);
+        let (from, shift) = starts[l];
+        let mut j = if shift < 0 { -shift } else { 0 };
+        let stop = if columns as i32 - shift < query.len() as i32 { columns as i32 - shift } else { query.len() as i32 };
+        while j < stop {
+            unsafe { put(codes.add((j + shift) as usize), l, *query.as_ptr().add(j as usize)); }
+            j += 1;
+        }
+        let segment = (query.len() as i32 + 15) / 16;
+        j = 0;
+        while j < stop {
+            if j + shift >= 0 {
+                unsafe { put(inside.add((j + shift) as usize), l, 0); }
+            }
+            j += segment;
+        }
+        let n = if target.len() - (from as usize) < rows { target.len() - from as usize } else { rows };
+        let mut i = 0usize;
+        while i < n {
+            unsafe { put(targets.add(i), l, *target.as_ptr().add(from as usize + i)); }
+            i += 1;
+        }
+        if jobs[l].end < 255 { ends[l] = jobs[l].end as u8; }
+        live[l] = 255;
+        out[l] = NO_LOCAL;
+        l += 1;
+    }
+    let ends = V::from_array(ends);
+    let mut live = V::from_array(live);
+
+    let (matched, mismatch) = (s.mat[0] as i32 + bias, s.mat[1] as i32 + bias);
+    let gain = V::splat((matched - mismatch) as u8);
+    // 错配的得分不大于 0
+    let loss = V::splat((bias - mismatch) as u8);
+    let oe_del = V::splat((s.o_del + s.e_del) as u8);
+    let e_del = V::splat(s.e_del as u8);
+    let oe_ins = V::splat((s.o_ins + s.e_ins) as u8);
+    let e_ins = V::splat(s.e_ins as u8);
+    let mut high = zero;
+    let mut rising = zero;
+    let mut r = 0usize;
+    while r <= rows {
+        let mut top = zero;
+        if r < rows {
+            let t = unsafe { *targets.add(r) };
+            let mut diagonal = if r > 0 { unsafe { *above.add(r - 1) } } else { zero };
+            let (mut near, mut far) = (zero, zero);
+            let mut c = r;
+            while c < r + width {
+                unsafe {
+                    near = near & *inside.add(c);
+                    let same = (*codes.add(c)).simd_eq(t).select(gain, zero);
+                    let m = diagonal.saturating_add(same).saturating_sub(loss);
+                    diagonal = *above.add(c);
+                    let e = *es.add(c);
+                    let h = m.simd_max(e).simd_max(near);
+                    let whole = h.simd_max(far);
+                    *now.add(c) = whole;
+                    top = whole.simd_max(top);
+                    *es.add(c) = e.saturating_sub(e_del).simd_max(h.saturating_sub(oe_del));
+                    let open = h.saturating_sub(oe_ins);
+                    near = near.saturating_sub(e_ins).simd_max(open);
+                    far = far.saturating_sub(e_ins).simd_max(open);
+                }
+                c += 1;
+            }
+            top = top & live;
+        }
+        let raised = top.simd_max(high).simd_ne(high).select(all, zero);
+        // 上一行是高点，这一行没有更高：趁上一行还在，找出高点的列。并列时取最靠前的
+        let peak = rising & !raised;
+        if peak.simd_ne(zero).any() {
+            let mut wanted = peak;
+            let mut c = r - 1;
+            while c < r - 1 + width {
+                let hit = unsafe { *above.add(c) }.simd_eq(high).select(wanted, zero);
+                let mut lanes = hit.simd_ne(zero).to_bitmask();
+                if lanes != 0 {
+                    wanted = wanted & !hit;
+                    while lanes != 0 {
+                        let l = lanes.trailing_zeros() as usize;
+                        out[l].te = r as i32 - 1 + starts[l].0;
+                        out[l].qe = c as i32 - starts[l].1;
+                        lanes &= lanes - 1;
+                    }
+                    if wanted.simd_eq(zero).all() { break; }
+                }
+                c += 1;
+            }
+        }
+        high = high.simd_max(top);
+        rising = raised;
+        live = live & high.simd_max(ends).simd_eq(high).select(zero, all);
+        (above, now) = (now, above);
+        r += 1;
+        if live.simd_eq(zero).all() && rising.simd_eq(zero).all() {
+            break;
+        }
+    }
+    let high = high.to_array();
+    l = 0;
+    while l < jobs.len() {
+        out[l].score = high[l] as i32;
         l += 1;
     }
 }

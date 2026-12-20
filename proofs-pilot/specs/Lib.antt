@@ -1,0 +1,89 @@
+-- 局部比对得分的定义，和命题用到的几个词。
+
+from Prim.Native.Nat use suc, zero
+from Rattle.rescue_bound.types use Cell, Scoring
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, ltb, max, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- 左上角的 H 加上 q 对 t 的得分。ℕ 的减法停在 0，所以“不低于 0”是自带的。
+abbrev pub paired : Scoring → ℕ → ℕ → ℕ → ℕ
+paired s h q t = cond (ltb 3 q || ltb 3 t) (h - 1) (cond (eqb q t) (h + s.a) (h - s.b))
+
+abbrev pub gap : (h old start extend : ℕ) → ℕ
+gap h old start extend = max (h - (start + extend)) (old - extend)
+
+abbrev pub cell : ℕ → ℕ → Cell
+cell h e = record { h = h; e = e }
+
+-- H(i, j) = max(H(i-1, j-1) + s(q, t), E(i, j), F(i, j), 0)
+abbrev pub top : Scoring → (t q : ℕ) → Cell → (diagonal f : ℕ) → ℕ
+top s t q up diagonal f = max (paired s diagonal q t) (max up.e f)
+
+-- 目标碱基 t 这一行，从左到右。
+abbrev pub row : Scoring → (t : ℕ) (query : List ℕ) (above : List Cell) (diagonal f : ℕ) → List Cell
+row s t [] above diagonal f = []
+row s t (q ∷ qs) [] diagonal f = []
+row s t (q ∷ qs) (up ∷ above) diagonal f =
+    cell (top s t q up diagonal f) (gap (top s t q up diagonal f) up.e s.o_del s.e_del)
+    ∷ row s t qs above up.h (gap (top s t q up diagonal f) f s.o_ins s.e_ins)
+
+abbrev pub highest : List Cell → ℕ → ℕ
+highest [] best = best
+highest (c ∷ cells) best = highest cells (max best c.h)
+
+abbrev pub blank : List ℕ → List Cell
+blank [] = []
+blank (q ∷ qs) = cell 0 0 ∷ blank qs
+
+abbrev pub rows : Scoring → (query target : List ℕ) → List Cell → ℕ → ℕ
+rows s query [] cells best = best
+rows s query (t ∷ ts) cells best =
+    rows s query ts (row s t query cells 0 0) (highest (row s t query cells 0 0) best)
+
+-- 最优局部比对得分：所有格子里 H 的最大值。
+abbrev pub score : Scoring → (query target : List ℕ) → ℕ
+score s query target = rows s query target (blank query) 0
+
+-- 空位代价之和不溢出
+abbrev pub Fits : Scoring → Type 0
+Fits s = (s.o_del + s.e_del < 2 ^ 32) × (s.o_ins + s.e_ins < 2 ^ 32)
+
+abbrev pub Below : ℕ → List Cell → Type 0
+Below limit [] = ⊤
+Below limit (c ∷ cells) = (c.h ≤ limit) × (c.e ≤ limit) × Below limit cells
+
+-- N 的个数
+abbrev pub unknown : List ℕ → ℕ
+unknown [] = 0
+unknown (x ∷ xs) = cond (ltb 3 x) 1 0 + unknown xs
+
+-- 全是 ACGT
+abbrev pub Called : List ℕ → Type 0
+Called [] = ⊤
+Called (x ∷ xs) = (x < 4) × Called xs
+
+-- 两条序列里都出现的 k 长 ACGT 串
+abbrev pub Shared : ℕ → (one other : List ℕ) → Type 0
+Shared k one other =
+    (word : List ℕ) × (length word ≡ k) × Called word
+    × ((before : List ℕ) × (after : List ℕ) × (before ++ (word ++ after) ≡ one))
+    × ((before : List ℕ) × (after : List ℕ) × (before ++ (word ++ after) ≡ other))
+
+-- 错配和任何一种空位都能抵掉 k - 1 个匹配
+abbrev pub Strict : Scoring → ℕ → Type 0
+Strict s k = (s.a * (k - 1) ≤ s.b) × (s.a * (k - 1) ≤ s.o_del + s.e_del) × (s.a * (k - 1) ≤ s.o_ins + s.e_ins)
+
+-- 两条序列是否以同一个 k 长的 ACGT 串开头
+abbrev pub starts_same : ℕ → (one other : List ℕ) → Bool
+starts_same zero _ _ = true
+starts_same (suc k) [] _ = false
+starts_same (suc k) (x ∷ xs) [] = false
+starts_same (suc k) (x ∷ xs) (y ∷ ys) = eqb x y && ltb x 4 && starts_same k xs ys
+
+abbrev pub occurs : ℕ → (one target : List ℕ) → Bool
+occurs k one [] = starts_same k one []
+occurs k one (t ∷ ts) = starts_same k one (t ∷ ts) || occurs k one ts
+
+abbrev pub shares : ℕ → (query target : List ℕ) → Bool
+shares k [] target = occurs k [] target
+shares k (q ∷ qs) target = occurs k (q ∷ qs) target || shares k qs target

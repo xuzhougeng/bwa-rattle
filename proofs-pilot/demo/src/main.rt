@@ -1,0 +1,43 @@
+//! 每行一对序列：`a b o_del e_del o_ins e_ins k least query target`，碱基写成 0–4。
+//! 输出 `得分 能否跳过`，用来和 bwa 的 ksw_align2 对拍，也让定理落到一个真正的程序上。
+
+#![dialect(Rust)]
+
+use rescue_bound::{Scoring, can_skip, score};
+
+fn answer(s: Scoring, query: &[u8], target: &[u8], k: u32, least: u32) -> Option<(u32, bool)>
+    ensures {
+        (best : ℕ) → result ≡ Some (best, true) → best < least
+    }
+{
+    if s.a > 255 || s.o_del > 65535 || s.e_del > 65535 || s.o_ins > 65535 || s.e_ins > 65535 || target.len() > 65535 {
+        return None;
+    }
+    let skip = can_skip(s, query, target, k, least);
+    Some((score(s, query, target), skip))
+}
+
+fn codes(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in text.as_bytes() {
+        out.push(c.wrapping_sub(48));
+    }
+    out
+}
+
+fn main() {
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut n = Vec::new();
+        for i in 0..8 {
+            n.push(words[i].parse::<u32>().unwrap());
+        }
+        let s = Scoring { a: n[0], b: n[1], o_del: n[2], e_del: n[3], o_ins: n[4], e_ins: n[5] };
+        let (query, target) = (codes(words[8]), codes(words[9]));
+        match answer(s, &query, &target, n[6], n[7]) {
+            Some((best, skip)) => println!("{} {}", best, skip as u8),
+            None => println!("out of range"),
+        }
+    }
+}

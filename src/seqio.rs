@@ -3,18 +3,90 @@
 use std::fs::File;
 use std::os::fd::FromRawFd;
 
+use crate::bytes;
 use crate::cnum::{is_digit, is_space};
 use crate::inflate::Source;
 use crate::out;
 use crate::popen;
 
 /// 一条 read。`seq` 是碱基编码：ACGT 为 0..3，'-' 为 5，其余为 4。
-pub struct Read {
-    pub name: Vec<u8>,
-    pub comment: Vec<u8>,
-    pub seq: Vec<u8>,
+#[derive(Clone, Copy)]
+pub struct Read<'a> {
+    pub name: &'a [u8],
+    pub comment: &'a [u8],
+    pub seq: &'a [u8],
     /// FASTA 没有质量，为空
-    pub qual: Vec<u8>,
+    pub qual: &'a [u8],
+}
+
+/// 一条 read 在 `Batch::text` 里的位置：名字、注释、序列、质量依次存放
+struct Span {
+    name: usize,
+    name_len: usize,
+    comment: usize,
+    comment_len: usize,
+    seq: usize,
+    qual: usize,
+    end: usize,
+}
+
+/// 一批 read。内容都在一块内存里，用完接着装下一批
+pub struct Batch {
+    text: Vec<u8>,
+    spans: Vec<Span>,
+}
+
+impl Batch {
+    pub fn new() -> Batch {
+        Batch { text: Vec::new(), spans: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.spans.clear();
+    }
+
+    /// 最后一条的碱基数
+    fn last_len(&self) -> i32 {
+        self.spans.last().map_or(0, |s| (s.qual - s.seq) as i32)
+    }
+
+    /// 去掉最后一条
+    fn pop(&mut self) {
+        if let Some(last) = self.spans.pop() {
+            self.text.truncate(last.name);
+        }
+    }
+
+    pub fn reads(&self) -> Vec<Read<'_>> {
+        let text = &self.text[..];
+        let read = |s: &Span| Read {
+            name: &text[s.name..s.name + s.name_len],
+            comment: &text[s.comment..s.comment + s.comment_len],
+            seq: &text[s.seq..s.qual],
+            qual: &text[s.qual..s.end],
+        };
+        self.spans.iter().map(read).collect()
+    }
+
+    /// 总碱基数
+    pub fn bases(&self) -> usize {
+        self.spans.iter().map(|s| s.qual - s.seq).sum()
+    }
+
+    pub fn drop_comments(&mut self) {
+        for s in self.spans.iter_mut() {
+            s.comment_len = 0;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,7 +102,6 @@ pub struct Reader {
     eof: bool,
     /// 上一次读时已经读掉的记录开头字符，0 表示没有
     last_char: u8,
-    encode: [u8; 256],
 }
 
 /// kopen：`-` 是标准输入，`<命令` 是命令的输出，其余是文件
@@ -43,15 +114,7 @@ pub fn open(path: &[u8]) -> Option<Reader> {
     } else {
         File::open(&String::from_utf8_lossy(path).into_owned()).ok()?
     };
-    let mut encode = [4u8; 256];
-    // nst_nt4_table；值小于 4 的字节会被当作已经编码过的碱基
-    for (c, code) in [(b'A', 0), (b'C', 1), (b'G', 2), (b'T', 3)] {
-        encode[c as usize] = code;
-        encode[(c | 32) as usize] = code;
-        encode[code as usize] = code;
-    }
-    encode[b'-' as usize] = 5;
-    Some(Reader { source: Source::new(file), buf: Vec::new(), pos: 0, eof: false, last_char: 0, encode })
+    Some(Reader { source: Source::new(file), buf: Vec::new(), pos: 0, eof: false, last_char: 0 })
 }
 
 impl Reader {
@@ -81,9 +144,9 @@ impl Reader {
         Some(self.buf[self.pos - 1])
     }
 
-    /// ks_getuntil2：读到分隔符为止，追加到 `s`。没有任何数据时返回 None，
+    /// ks_getuntil2：读到分隔符为止，追加到 `s`，这一项是从 `from` 开始的。没有任何数据时返回 None，
     /// 否则返回停在哪个分隔符上（到文件末尾为 0）。
-    fn until(&mut self, what: Until, s: &mut Vec<u8>) -> Option<u8> {
+    fn until(&mut self, what: Until, s: &mut Vec<u8>, from: usize) -> Option<u8> {
         if !self.more() {
             return None;
         }
@@ -91,7 +154,7 @@ impl Reader {
         while self.more() {
             let rest = &self.buf[self.pos..];
             let found = match what {
-                Until::Line => rest.iter().position(|&c| c == b'\n'),
+                Until::Line => bytes::find(rest, b'\n'),
                 Until::Space => rest.iter().position(|&c| is_space(c)),
             };
             match found {
@@ -107,14 +170,29 @@ impl Reader {
                 }
             }
         }
-        if what == Until::Line && s.len() > 1 && s[s.len() - 1] == b'\r' {
+        if what == Until::Line && s.len() - from > 1 && s[s.len() - 1] == b'\r' {
             s.pop();
         }
         Some(stop)
     }
 
+    /// 读一条，加到 `batch` 里；文件结束或记录有错时返回 false
+    fn next(&mut self, batch: &mut Batch) -> bool {
+        let start = batch.text.len();
+        match self.parse(&mut batch.text) {
+            Some(span) => {
+                batch.spans.push(span);
+                true
+            }
+            None => {
+                batch.text.truncate(start);
+                false
+            }
+        }
+    }
+
     /// kseq_read：文件结束或质量长度与序列不符时返回 None
-    fn next(&mut self) -> Option<Read> {
+    fn parse(&mut self, text: &mut Vec<u8>) -> Option<Span> {
         if self.last_char == 0 {
             loop {
                 let c = self.getc()?;
@@ -124,11 +202,13 @@ impl Reader {
                 }
             }
         }
-        let mut read = Read { name: Vec::new(), comment: Vec::new(), seq: Vec::new(), qual: Vec::new() };
-        let stop = self.until(Until::Space, &mut read.name)?;
+        let name = text.len();
+        let stop = self.until(Until::Space, text, name)?;
+        let comment = text.len();
         if stop != b'\n' {
-            self.until(Until::Line, &mut read.comment);
+            self.until(Until::Line, text, comment);
         }
+        let seq = text.len();
         let mut has_qual = false;
         while let Some(c) = self.getc() {
             if c == b'\n' {
@@ -142,34 +222,33 @@ impl Reader {
                 has_qual = true;
                 break;
             }
-            read.seq.push(c);
-            self.until(Until::Line, &mut read.seq);
+            text.push(c);
+            self.until(Until::Line, text, seq);
         }
+        let qual = text.len();
+        let len = qual - seq;
         if has_qual {
             loop {
                 if self.getc()? == b'\n' {
                     break;
                 }
             }
-            read.qual.reserve(read.seq.len() + 1);
-            while self.until(Until::Line, &mut read.qual).is_some() && read.qual.len() < read.seq.len() {}
+            while self.until(Until::Line, text, qual).is_some() && text.len() - qual < len {}
             self.last_char = 0;
-            if read.qual.len() != read.seq.len() {
+            if text.len() - qual != len {
                 return None;
             }
         }
         // trim_readno：去掉 /1、/2
-        let n = read.name.len();
-        if n > 2 && read.name[n - 2] == b'/' && is_digit(read.name[n - 1]) {
-            read.name.truncate(n - 2);
+        let mut shown = &text[name..comment];
+        let n = shown.len();
+        if n > 2 && shown[n - 2] == b'/' && is_digit(shown[n - 1]) {
+            shown = &shown[..n - 2];
         }
         // 名字以后都当 C 字符串用
-        let n = until_nul(&read.name).len();
-        read.name.truncate(n);
-        for c in read.seq.iter_mut() {
-            *c = self.encode[*c as usize];
-        }
-        Some(read)
+        let name_len = until_nul(shown).len();
+        bytes::encode(&mut text[seq..qual]);
+        Some(Span { name, name_len, comment, comment_len: seq - comment, seq, qual, end: text.len() })
     }
 
     /// 输入是否在 gzip 流的中途断掉
@@ -180,38 +259,37 @@ impl Reader {
 
 /// C 字符串：到第一个 NUL 为止
 pub fn until_nul(s: &[u8]) -> &[u8] {
-    &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
+    &s[..bytes::find(s, 0).unwrap_or(s.len())]
 }
 
-/// bseq_read：读一批，总碱基数达到 `chunk_size` 为止；有第二个文件时两端交错存放
-pub fn read_batch(chunk_size: i32, first: &mut Reader, mut second: Option<&mut Reader>) -> Vec<Read> {
-    let mut reads = Vec::new();
+/// bseq_read：读一批放进 `batch`，总碱基数达到 `chunk_size` 为止；有第二个文件时两端交错存放
+pub fn read_batch(chunk_size: i32, first: &mut Reader, mut second: Option<&mut Reader>, batch: &mut Batch) {
+    batch.clear();
+    if batch.text.capacity() == 0 {
+        // 省去边读边长时的搬动；没有用到的部分不占物理内存
+        batch.text.reserve((chunk_size.max(0) as usize).min(1 << 25) / 2 * 5);
+    }
     let mut size = 0i32;
-    while let Some(r1) = first.next() {
-        let mut r2 = None;
+    while first.next(batch) {
+        size = size.wrapping_add(batch.last_len());
         if let Some(second) = &mut second {
-            r2 = second.next();
-            if r2.is_none() {
+            if !second.next(batch) {
                 eprintln!("[W::bseq_read] the 2nd file has fewer sequences.");
+                size = size.wrapping_sub(batch.last_len());
+                batch.pop();
                 break;
             }
+            size = size.wrapping_add(batch.last_len());
         }
-        size = size.wrapping_add(r1.seq.len() as i32);
-        reads.push(r1);
-        if let Some(r2) = r2 {
-            size = size.wrapping_add(r2.seq.len() as i32);
-            reads.push(r2);
-        }
-        if size >= chunk_size && reads.len() & 1 == 0 {
+        if size >= chunk_size && batch.len() & 1 == 0 {
             break;
         }
     }
     if size == 0 {
         if let Some(second) = second {
-            if second.next().is_some() {
+            if second.next(&mut Batch::new()) {
                 eprintln!("[W::bseq_read] the 1st file has fewer sequences.");
             }
         }
     }
-    reads
 }

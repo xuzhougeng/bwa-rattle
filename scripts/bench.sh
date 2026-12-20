@@ -49,6 +49,7 @@ run1() { # 程序序号 参数模板 线程数 统计文件
 	[ ! -e "$O/idx.$1" ] || idx=idx.$1
 	set -f; eval "set -- \"$exe\" \"$4\" $(echo "$2" | sed -e "s/@T@/$3/g" -e "s/ idx\// $idx\//g")"; set +f
 	local st=$2; exe=$1; shift 2
+	rm -f "${O:?}/out.sam" # 否则 runcase 打开时要先清空上一次的大文件，这段时间会算进去
 	"$TOOLS_BIN/runcase" -a bwa -C "$O" -i /dev/null -o "$O/out.sam" -e "$O/err" -s "$st" -- "$exe" "$@" ||
 		{ tail -3 "$O/err" >&2; die "$exe failed on: $*"; }
 }

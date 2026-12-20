@@ -4,6 +4,8 @@
 
 mod banded;
 mod bases;
+mod btree;
+mod bytes;
 mod diag;
 mod flock;
 mod fmindex_plain;
@@ -15,17 +17,22 @@ mod mems;
 mod opts;
 mod rank;
 mod seed;
+mod scout;
+mod shelf;
 mod slim;
 mod striped;
 mod wide;
 
+use btree::BTree;
 use fmindex_plain::Plain;
 use ksw::{Extension, KswBuf, Local};
+use scout::Course;
 use ksw_plain::PlainBuf;
 use opts::MemOpt;
 use mems::{Finder, Intv, Kmers, LOCATED};
-use rank::Rank;
+use rank::{Rank, Samples};
 use seed::SeedBuf;
+use shelf::Shelf;
 
 /// splitmix64
 pub struct Rng(u64);
@@ -82,14 +89,26 @@ fn options(rng: &mut Rng) -> (&'static str, MemOpt) {
     (name, opt)
 }
 
-/// 查询，以及由它突变而来的目标；出错率从 0 到很高
+/// 查询，以及由它突变而来的目标；出错率从 0 到很高，有的半路才开始高，有的带串联重复
 fn sequences(rng: &mut Rng, max_len: usize) -> (Vec<u8>, Vec<u8>) {
     let n = 1 + rng.below(max_len);
     let alphabet = if rng.below(4) == 0 { 1 + rng.below(3) } else { 4 };
     let mut query: Vec<u8> = (0..n).map(|_| rng.below(alphabet) as u8).collect();
-    let rate = rng.pick(&[0, 3, 10, 50, 150, 400, 1000]);
+    if rng.below(4) == 0 {
+        // 有些位置与前一个周期相同
+        let period = 1 + rng.below(60);
+        for i in period..n {
+            if rng.below(12) != 0 {
+                query[i] = query[i - period];
+            }
+        }
+    }
+    let before = rng.pick(&[0, 3, 10, 50, 150, 400, 1000]);
+    let change = if rng.below(3) == 0 { rng.below(n) } else { n };
+    let after = rng.pick(&[0, 400, 1000, 1000]);
     let mut target = Vec::new();
-    for &q in &query {
+    for (i, &q) in query.iter().enumerate() {
+        let rate = if i < change { before } else { after };
         if rng.below(1000) >= rate {
             target.push(q);
             continue;
@@ -133,18 +152,58 @@ fn fail(what: &str, round: usize, detail: String) -> ! {
     std::process::exit(1);
 }
 
-fn test_extend(rng: &mut Rng, rounds: usize) {
+/// `course` 管得了的输入：短查询，目标有富余，罚分在它的范围里；目标里还插着查询别处的拷贝
+fn scouted(rng: &mut Rng) -> (&'static str, MemOpt, Vec<u8>, Vec<u8>) {
+    let mut opt = MemOpt::new();
+    if rng.below(3) == 0 {
+        opt.b = rng.range(2, 5);
+        (opt.o_del, opt.o_ins) = (rng.range(opt.b, 12), rng.range(opt.b, 12));
+        (opt.e_del, opt.e_ins) = (rng.range(1, 3), rng.range(1, 3));
+        opt.zdrop = rng.pick(&[0, 10, 30, 100]);
+    }
+    opt.mat = opts::score_matrix(opt.a, opt.b);
+    let max_len = rng.pick(&[60, 150, 250]);
+    let (mut query, mut target) = sequences(rng, max_len);
+    for c in query.iter_mut().chain(target.iter_mut()) {
+        *c &= 3;
+    }
+    for _ in 0..rng.below(3) {
+        let from = rng.below(query.len());
+        let copy = query[from..(from + rng.below(80)).min(query.len())].to_vec();
+        let at = rng.below(target.len() + 1);
+        if rng.below(2) == 0 {
+            let end = (at + copy.len()).min(target.len());
+            target.splice(at..end, copy);
+        } else {
+            target.splice(at..at, copy);
+        }
+    }
+    let room = query.len() + rng.below(120);
+    while target.len() < room {
+        target.push(rng.below(4) as u8);
+    }
+    ("scouted", opt, query, target)
+}
+
+/// `focus`：只用 `scouted` 的输入
+fn test_extend(rng: &mut Rng, rounds: usize, focus: bool) {
     let mut buf = KswBuf::new();
     let mut fresh = KswBuf::new();
-    let (mut diagonal, mut slim, mut diag, mut wide, mut wide32) = (0, 0, 0, 0, 0);
+    let (mut diagonal, mut straight, mut slim, mut diag, mut wide, mut wide32) = (0, 0, 0, 0, 0, 0);
+    let (mut banded, mut near) = (0, 0);
     for round in 0..rounds {
-        let (name, opt) = options(rng);
-        if opt.e_del == 0 && opt.e_ins == 0 && rng.below(8) != 0 {
-            continue;
-        }
-        let max_len = rng.pick(&[8, 40, 150, 150, 300, 1500]);
-        let (query, target) = sequences(rng, max_len);
-        let w = rng.pick(&[0, 1, 5, 20, 100, 100, 200, 400]);
+        let (name, opt, query, target) = if focus {
+            scouted(rng)
+        } else {
+            let (name, opt) = options(rng);
+            if opt.e_del == 0 && opt.e_ins == 0 && rng.below(8) != 0 {
+                continue;
+            }
+            let max_len = rng.pick(&[8, 40, 150, 150, 300, 1500]);
+            let (query, target) = sequences(rng, max_len);
+            (name, opt, query, target)
+        };
+        let w = if focus { rng.pick(&[20, 60, 100, 100, 100, 200]) } else { rng.pick(&[0, 1, 5, 20, 100, 100, 200, 400]) };
         let bonus = rng.pick(&[0, 5, 5, 100]);
         let h0 = match rng.below(10) {
             0 => rng.range(1, 5),
@@ -165,14 +224,33 @@ fn test_extend(rng: &mut Rng, rounds: usize) {
                 fail("extend_diagonal", round, describe(fields(&x)));
             }
         }
-        if let Some(x) = ksw::extend_slim(&mut buf, &opt, &query, &target, w, bonus, h0) {
+        if let Some(x) = ksw::extend_slim(&mut buf, &opt, &query, &target, w, bonus, h0, 0) {
             slim += 1;
             if fields(&x) != want {
                 fail("extend_slim", round, describe(fields(&x)));
             }
         }
-        if let Some(x) = ksw::extend_diag(&mut buf, &opt, &query, &target, w, bonus, h0, give_up) {
-            diag += 1;
+        let (mut on, mut close) = (None, None);
+        match ksw::course(&mut buf, &opt, &query, &target, w, bonus, h0) {
+            Course::Straight([score, end, gscore]) => {
+                on = Some(Extension { score, qle: end, tle: end, gtle: query.len() as i32, gscore, max_off: 0 });
+            }
+            Course::Banded(over) => {
+                banded += 1;
+                close = ksw::extend_slim(&mut buf, &opt, &query, &target, w, bonus, h0, over);
+            }
+            Course::Unknown => {}
+        }
+        let found = [
+            ("course", on),
+            ("extend_slim after course", close),
+            ("extend_diag", ksw::extend_diag(&mut buf, &opt, &query, &target, w, bonus, h0, give_up)),
+        ];
+        straight += found[0].1.is_some() as usize;
+        near += found[1].1.is_some() as usize;
+        diag += found[2].1.is_some() as usize;
+        for (which, x) in found {
+            let Some(x) = x else { continue };
             let (mut want, mut got) = (want, fields(&x));
             for x in [&mut want, &mut got] {
                 if x[4] <= 0 || x[4] <= x[0] - bonus {
@@ -183,7 +261,7 @@ fn test_extend(rng: &mut Rng, rounds: usize) {
                 }
             }
             if got != want {
-                fail("extend_diag", round, describe(got));
+                fail(which, round, describe(got));
             }
         }
         if let Some(x) = ksw::extend_wide(&mut buf, &opt, &query, &target, w, bonus, h0) {
@@ -194,7 +272,37 @@ fn test_extend(rng: &mut Rng, rounds: usize) {
             }
         }
     }
-    println!("extend: {rounds} rounds, {diagonal} by the diagonal, {slim} near it, {diag} by antidiagonals, {wide} by vectors ({wide32} of 32 bits)");
+    println!("extend: {rounds} rounds, {diagonal} by the diagonal, {straight} proved to stay on it, {slim} near it, {near} of {banded} in a proved band, {diag} by antidiagonals, {wide} by vectors ({wide32} of 32 bits){}", if focus { " (focused)" } else { "" });
+}
+
+/// 排好的数组与 B 树：键有重复或者很多时也要一样
+fn test_shelf(rng: &mut Rng, rounds: usize) {
+    let (mut shelf, mut tree) = (Shelf::new(), BTree::new());
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    for round in 0..rounds {
+        shelf.clear();
+        tree.clear();
+        let n = rng.pick(&[3, 20, 200, 200, 3000]);
+        let range = rng.pick(&[10, 1000, 1 << 40, 1 << 40]);
+        let mut value = 0;
+        for _ in 0..rng.below(n) {
+            let key = rng.below(range) as i64;
+            if shelf.lower(key) != tree.lower(key) {
+                fail("shelf", round, format!("lower({key}) after {value} keys"));
+            }
+            if rng.below(3) != 0 {
+                shelf.insert(key, value);
+                tree.insert(key, value);
+                value += 1;
+            }
+        }
+        shelf.in_order(&mut got);
+        tree.in_order(&mut want);
+        if got != want {
+            fail("shelf", round, format!("order of {value} keys"));
+        }
+    }
+    println!("shelf: {rounds} rounds");
 }
 
 fn test_global(rng: &mut Rng, rounds: usize) {
@@ -212,6 +320,13 @@ fn test_global(rng: &mut Rng, rounds: usize) {
         let trace = rng.below(4) != 0;
         let (mut want, mut got) = (Vec::new(), Vec::new());
         let score = ksw::global_scalar(&mut fresh, &opt, &query, &target, w, trace.then_some(&mut want));
+        // 估计的得分准不准都不该影响结果
+        let expected = score.wrapping_add(rng.pick(&[0, 0, 0, -10, -50, 10, 1000]));
+        let mut near = Vec::new();
+        let again = ksw::global(&mut buf, &opt, &query, &target, w, Some(expected), trace.then_some(&mut near));
+        if again != score || near != want {
+            fail("global", round, format!("{name} a={} b={} o={},{} e={},{} w={w} expected={expected}\nquery  {query:?}\ntarget {target:?}\nwant {score} {want:?}\ngot  {again} {near:?}", opt.a, opt.b, opt.o_del, opt.o_ins, opt.e_del, opt.e_ins));
+        }
         if let Some(x) = ksw::global_wide(&mut buf, &opt, &query, &target, w, trace.then_some(&mut got)) {
             wide += 1;
             traced += trace as usize;
@@ -237,11 +352,20 @@ fn locals(x: &Local) -> [i32; 7] {
 fn test_align(rng: &mut Rng, rounds: usize) {
     let (mut buf, mut plain) = (KswBuf::new(), PlainBuf::new());
     let mut out = Vec::new();
-    let (mut pairs, mut bytes) = (0, 0);
+    let (mut pairs, mut bytes, mut solved) = (0, 0, 0);
     for round in 0..rounds {
         let (name, opt) = options(rng);
         let max_len = rng.pick(&[8, 40, 150, 150, 300]);
-        let (query, _) = sequences(rng, max_len);
+        let (mut query, _) = sequences(rng, max_len);
+        if rng.below(4) == 0 {
+            // 串联重复，命中很多
+            let unit = 1 + rng.below(60);
+            for i in unit..query.len() {
+                if rng.below(20) > 0 {
+                    query[i] = query[i - unit];
+                }
+            }
+        }
         // 目标：查询的几份突变拷贝，夹在随机序列里
         let mut targets: Vec<Vec<u8>> = Vec::new();
         for _ in 0..rng.pick(&[1, 3, 6, 12, 40]) {
@@ -286,8 +410,12 @@ fn test_align(rng: &mut Rng, rounds: usize) {
             bytes += narrow as usize;
             let want = locals(&ksw_plain::align(&mut plain, &opt, query, t, narrow, Some(min_sub)));
             let mut got = locals(got);
-            if want[0] < min_sub && got[0] == want[0] {
-                got = want; // 低于下限时只有得分可用
+            if got[3] == ksw::LATER {
+                solved += 1;
+                (got[3], got[4]) = ksw::second_best(&mut buf, &opt, query, t, min_sub);
+            }
+            if want[0] < min_sub && got[0] < min_sub {
+                got = want; // 低于下限时各项都没有意义
             }
             if round % 2 == 0 && ksw::local_score(&mut buf, &opt, query, t) != ksw_plain::align(&mut plain, &opt, query, t, false, None).score {
                 got = [-9; 7];
@@ -304,7 +432,7 @@ fn test_align(rng: &mut Rng, rounds: usize) {
             }
         }
     }
-    println!("align: {pairs} pairs, {bytes} of 8 bits");
+    println!("align: {pairs} pairs, {bytes} of 8 bits, {solved} without dynamic programming");
 }
 
 /// 给随机序列及其反向互补建索引，格式同 `bwa index` 写出的
@@ -427,16 +555,29 @@ fn convert(rng: &mut Rng, plain: &Plain, region: u32) -> Rank {
     rank
 }
 
-fn kmers(rank: &Rank, k: usize) -> Kmers {
+fn kmers(rank: &Rank, k: usize, shift: u32) -> Kmers {
     let mut table = mems::singles(rank);
+    let mut starts: Vec<u32> = table.iter().map(|&row| row as u32).collect();
+    let mut shorter = Vec::new();
     for _ in 1..k {
-        let n = table.len() * 4;
-        let mut longer = Vec::with_capacity(n);
-        mems::lengthen(rank, &table, &mut longer.spare_capacity_mut()[..n]);
-        unsafe { longer.set_len(n) };
-        table = longer;
+        let n = table.len();
+        let (mut wide, mut narrow) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 4));
+        let (a, rest) = wide.spare_capacity_mut()[..n * 4].split_at_mut(n);
+        let (b, rest) = rest.split_at_mut(n);
+        let (c, d) = rest.split_at_mut(n);
+        mems::prepend_u64(rank, &table, &mut [a, b, c, d]);
+        let (a, rest) = narrow.spare_capacity_mut()[..n * 4].split_at_mut(n);
+        let (b, rest) = rest.split_at_mut(n);
+        let (c, d) = rest.split_at_mut(n);
+        mems::prepend_u32(rank, &table, &mut [a, b, c, d]);
+        unsafe {
+            wide.set_len(n * 4);
+            narrow.set_len(n * 4);
+        }
+        shorter = table;
+        (table, starts) = (wide, narrow);
     }
-    Kmers { k, table }
+    Kmers::new(rank, k, starts, &shorter, shift)
 }
 
 fn test_rank(rng: &mut Rng, rounds: usize) {
@@ -466,16 +607,21 @@ fn test_rank(rng: &mut Rng, rounds: usize) {
         }
         let mut rows: Vec<u64> = (0..rng.below(300)).map(|_| rng.below(plain.seq_len as usize + 1) as u64).collect();
         let want: Vec<u64> = rows.iter().map(|&k| plain.sa(k)).collect();
+        let samples = Samples {
+            shift: plain.sa_shift,
+            low: plain.sa.iter().map(|&p| p.wrapping_add(1) as u32).collect(),
+            high: if rng.below(2) == 0 { vec![0; plain.sa.len()] } else { Vec::new() },
+        };
         let asked = rows.clone();
-        rank.locate(&mut rows, &plain.sa, plain.sa_shift);
+        rank.locate(&mut rows, &samples);
         locates += rows.len();
         if rows != want {
             fail("Rank::locate", round, format!("region={region} {asked:?}\nwant {want:?}\ngot  {rows:?}"));
         }
 
         // 种子搜索：两种写法找到的集合应当相同
-        let kmers = kmers(&rank, 1 + rng.below(5));
-        let fm = Finder { rank: &rank, kmers: &kmers, sa: &plain.sa, sa_shift: plain.sa_shift, pac: &pac, l_pac: l_pac as u64 };
+        let kmers = kmers(&rank, 1 + rng.below(6), rng.pick(&[32, 32, 10, 6]));
+        let fm = Finder { rank: &rank, kmers: &kmers, sa: &samples, pac: &pac, l_pac: l_pac as u64 };
         let rarest = (0..4).map(|c| plain.l2[c + 1] - plain.l2[c]).min().unwrap();
         if rarest == 0 {
             continue;
@@ -517,7 +663,9 @@ fn main() {
     let number = |i: usize, default: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
     let (rounds, seed) = (number(1, 100000) as usize, number(2, 1));
     let mut rng = Rng(seed);
-    test_extend(&mut rng, rounds);
+    test_extend(&mut rng, rounds, false);
+    test_extend(&mut rng, rounds, true);
+    test_shelf(&mut rng, rounds / 50);
     test_global(&mut rng, rounds / 2);
     test_align(&mut rng, rounds / 4);
     test_rank(&mut rng, rounds / 100 + 1);

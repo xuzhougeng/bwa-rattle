@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rescue_bound.crate.given use
+    blank-given, highest-given, occurs-given, row-given, score-given, shares-given, starts_same-given, unknown-given
+use Rattle.rescue_bound.specs as specs
+from RattleGenerated.Prelude use drop, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+
+abbrev pub row {𝓁} : row-given {𝓁, _}
+row = record {
+  loop-j = λ now.
+      (now.out ++ specs.row now.s now.t (drop now.j now.query.now) (drop now.j now.above.now) now.diagonal now.f
+        ≡ specs.row now.s now.t now.query.now now.above.now 0 0)
+      × (now.j ≤ length now.query.now)
+      × (now.diagonal + now.s.a < 2 ^ 32);
+  loop-j-measure = λ now. length now.query - now.j;
+}
+
+abbrev pub highest {𝓁} : highest-given {𝓁, _}
+highest = record {
+  loop-c = λ now. specs.highest now.c-iterator now.best ≡ specs.highest now.cells.now now.args.best;
+}
+
+abbrev pub blank {𝓁} : blank-given {𝓁, _}
+blank = record {
+  loop-_q = λ now. now.out ++ specs.blank now._q-iterator ≡ specs.blank now.query.now;
+}
+
+abbrev pub score {𝓁} : score-given {𝓁, _}
+score = record {
+  loop-t = λ now.
+      (specs.rows now.s now.query.now now.t-iterator now.cells now.best ≡ specs.score now.s now.query.now now.target.now)
+      × (length now.cells ≡ length now.query.now)
+      × (length now.t-iterator ≤ length now.target.now)
+      × specs.Below (now.s.a * (length now.target.now - length now.t-iterator)) now.cells;
+}
+
+abbrev pub starts_same {𝓁} : starts_same-given {𝓁, _}
+starts_same = record {
+  loop-i = λ now.
+      (specs.starts_same (now.k - now.i) (drop now.i now.one.now) (drop now.i now.other.now)
+        ≡ specs.starts_same now.k now.one.now now.other.now)
+      × (now.i ≤ now.k);
+  loop-i-measure = λ now. now.k - now.i;
+}
+
+abbrev pub occurs {𝓁} : occurs-given {𝓁, _}
+occurs = record {
+  loop-j = λ now.
+      (specs.occurs now.k now.one.now (drop now.j now.target.now) ≡ specs.occurs now.k now.one.now now.target.now)
+      × (now.j ≤ length now.target.now);
+  loop-j-measure = λ now. length now.target - now.j;
+}
+
+abbrev pub shares {𝓁} : shares-given {𝓁, _}
+shares = record {
+  loop-i = λ now.
+      (specs.shares now.k (drop now.i now.query.now) now.target.now ≡ specs.shares now.k now.query.now now.target.now)
+      × (now.i ≤ length now.query.now);
+  loop-i-measure = λ now. length now.query - now.i;
+}
+
+abbrev pub unknown {𝓁} : unknown-given {𝓁, _}
+unknown = record {
+  loop-c = λ now.
+      (now.n + specs.unknown now.c-iterator ≡ specs.unknown now.codes.now)
+      × (now.n + length now.c-iterator ≤ length now.codes.now);
+}

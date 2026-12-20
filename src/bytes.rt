@@ -1,0 +1,118 @@
+//! 文本里的逐字节操作，一次 32 个：找一个字节、把碱基字符换成编码。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+type V = Simd<u8, 32>;
+
+#[inline(always)]
+unsafe fn load(p: *const u8) -> V {
+    unsafe { (p as *const V).read_unaligned() }
+}
+
+/// 第一个 c 在哪里
+pub fn find(s: &[u8], c: u8) -> Option<usize> {
+    let (p, n) = (s.as_ptr(), s.len());
+    let wanted = V::splat(c);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let found = unsafe { load(p.add(i)) }.simd_eq(wanted).to_bitmask();
+        if found != 0 {
+            return Some(i + found.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < n {
+        if unsafe { *p.add(i) } == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// nst_nt4_table：ACGT 不分大小写换成 0..3，'-' 换成 5，其余是 4；小于 4 的字节当作已经换过的，不变
+#[inline(always)]
+fn code(x: V) -> V {
+    let upper = x & V::splat(!32);
+    let mut to = V::splat(4);
+    to = upper.simd_eq(V::splat(b'A')).select(V::splat(0), to);
+    to = upper.simd_eq(V::splat(b'C')).select(V::splat(1), to);
+    to = upper.simd_eq(V::splat(b'G')).select(V::splat(2), to);
+    to = upper.simd_eq(V::splat(b'T')).select(V::splat(3), to);
+    to = x.simd_eq(V::splat(b'-')).select(V::splat(5), to);
+    x.simd_min(V::splat(4)).simd_eq(x).select(x, to)
+}
+
+pub fn encode(s: &mut [u8]) {
+    let (p, n) = (s.as_mut_ptr(), s.len());
+    let mut i = 0usize;
+    while i + 32 <= n {
+        unsafe { (p.add(i) as *mut V).write_unaligned(code(load(p.add(i)))) };
+        i += 32;
+    }
+    if i < n {
+        let mut rest = [0u8; 32];
+        let mut j = 0usize;
+        while i + j < n {
+            unsafe { rest[j] = *p.add(i + j) };
+            j += 1;
+        }
+        let done = code(V::from_array(rest)).to_array();
+        j = 0;
+        while i + j < n {
+            unsafe { *p.add(i + j) = done[j] };
+            j += 1;
+        }
+    }
+}
+
+/// 从第 `from` 个起，a 与 b 第一个不配对的位置（不同，或者 b 不是 ACGT）；没有则是较短的长度
+#[inline]
+pub fn mismatch(a: &[u8], b: &[u8], from: usize) -> usize {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let (p, q) = (a.as_ptr(), b.as_ptr());
+    let mut i = from;
+    while i + 32 <= n {
+        let (x, y) = unsafe { (load(p.add(i)), load(q.add(i))) };
+        let same = (x.simd_eq(y) & y.simd_lt(V::splat(4))).to_bitmask() as u32;
+        if same != u32::MAX {
+            return i + (!same).trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    while i < n {
+        let (x, y) = unsafe { (*p.add(i), *q.add(i)) };
+        if x != y || y > 3 {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// 各编码（小于 8）按 `letters` 换成字符，接到 `out` 后面；`reverse` 时倒着来
+pub fn spell(codes: &[u8], letters: &[u8; 16], reverse: bool, out: &mut Vec<u8>) {
+    let n = codes.len();
+    let at = out.len();
+    out.reserve(n);
+    let table = u8x16::from_array(*letters);
+    unsafe {
+        let (from, to) = (codes.as_ptr(), out.as_mut_ptr().add(at));
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let x = (from.add(if reverse { n - i - 16 } else { i }) as *const u8x16).read_unaligned();
+            let x = table.swizzle_dyn(x);
+            let x = if reverse { x.reverse() } else { x };
+            (to.add(i) as *mut u8x16).write_unaligned(x);
+            i += 16;
+        }
+        while i < n {
+            let c = *from.add(if reverse { n - 1 - i } else { i });
+            *to.add(i) = letters[(c & 15) as usize];
+            i += 1;
+        }
+        out.set_len(at + n);
+    }
+}

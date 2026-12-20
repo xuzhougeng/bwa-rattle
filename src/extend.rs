@@ -6,6 +6,7 @@ use crate::ksw;
 use crate::mathx::{c_int, log};
 use crate::opts::MemOpt;
 use crate::out::{self, debug, debug_bases};
+use crate::overlap::Spans;
 use crate::refseq::RefSeq;
 use crate::region::Region;
 use crate::scratch::AlignBuf;
@@ -82,10 +83,17 @@ fn max_gap(opt: &MemOpt, qlen: i32) -> i32 {
 }
 
 /// 种子是否落在某个已有区域的对角线附近
-fn contained_in(opt: &MemOpt, l_query: i32, s: &Seed, regions: &[Region]) -> Option<usize> {
+fn contained_in(opt: &MemOpt, l_query: i32, s: &Seed, regions: &[Region], spans: &Spans) -> Option<usize> {
     let (qend, rend) = (s.qbeg + s.len, s.rbeg + s.len as i64);
-    for (i, p) in regions.iter().enumerate() {
-        if s.rbeg < p.rb || rend > p.re || s.qbeg < p.qb || qend > p.qe {
+    let mut next = 0;
+    loop {
+        let i = spans.around(next, s.rbeg, rend);
+        if i >= regions.len() {
+            return None;
+        }
+        next = i + 1;
+        let p = &regions[i];
+        if s.qbeg < p.qb || qend > p.qe {
             continue;
         }
         if (s.len - p.seedlen0) as f64 > 0.1 * l_query as f64 {
@@ -99,7 +107,6 @@ fn contained_in(opt: &MemOpt, l_query: i32, s: &Seed, regions: &[Region]) -> Opt
             }
         }
     }
-    None
 }
 
 /// 已延伸过的种子中，有没有与 s 重叠但不在同一对角线上的
@@ -157,7 +164,11 @@ pub fn extend_chain(
             lo = l_pac;
         }
     }
-    let AlignBuf { ksw, rseq, rev_ref, rev_query, order } = buf;
+    let AlignBuf { ksw, rseq, rev_ref, rev_query, order, spans } = buf;
+    if regions.is_empty() {
+        spans.clear();
+    }
+    assert!(spans.len() == regions.len());
     let (lo, hi, got) = refseq.fetch_seq(lo, seeds[0].rbeg, hi, rseq);
     assert!(got == rid);
 
@@ -169,7 +180,7 @@ pub fn extend_chain(
 
     for k in (0..seeds.len()).rev() {
         let s = seeds[order[k] as u32 as usize];
-        if let Some(i) = contained_in(opt, l_query, &s, regions) {
+        if let Some(i) = contained_in(opt, l_query, &s, regions, spans) {
             let p = &regions[i];
             debug!(
                 "** Seed({}) [{};{},{}] is almost contained in an existing alignment [{},{}) <=> [{},{})\n",
@@ -299,6 +310,7 @@ pub fn extend_chain(
         a.w = aw[0].max(aw[1]);
         a.seedlen0 = s.len;
         a.frac_rep = frac_rep;
+        spans.push(a.rb, a.re);
         regions.push(a);
     }
 }

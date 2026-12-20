@@ -24,9 +24,11 @@ case ${1:-} in
 	*) sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 2;;
 esac
 
+absolute() { case $1 in /*) printf '%s\n' "$1";; *) printf '%s/%s\n' "$PWD" "$1";; esac; }
 home=${RATTLE_HOME:-/data/bwa-rattle}
-rattle=${RATTLE:-$home/rattle/rattle/build/rattle}
-lib=${RATTLE_LIB:-$home/lib}
+rattle=$(absolute "${RATTLE:-$home/rattle/rattle/build/rattle}")
+lib=$(absolute "${RATTLE_LIB:-$home/lib}")
+out=$(absolute "$BUILD_DIR/$name")
 [ -x "$rattle" ] || die "no Rattle compiler at $rattle (set RATTLE_HOME or RATTLE)"
 
 interfaces=(); exports=(); objects=()
@@ -37,15 +39,16 @@ for c in core os access heap global alloc std; do
 	objects+=("$lib/$c/$c.rto")
 done
 
-out=$BUILD_DIR/$name
 t=$out/obj
 mkdir -p "$t"
+# 源码的路径会写进程序（panic 的位置），所以用相对路径：在哪个目录构建，得到的程序都一样
+cd "$ROOT"
 step() { # 子命令 产物 参数...
 	local what=$1 to=$2
 	shift 2
 	"$rattle" "$what" --crate-name "${crate//-/_}" --output "$to" "$@" || die "rattle $what failed"
 }
-step bodies "$t/bwa.rtb" "${interfaces[@]}" --export-output "$t/bwa.rtg" "$ROOT/src/$root"
+step bodies "$t/bwa.rtb" "${interfaces[@]}" --export-output "$t/bwa.rtg" "src/$root"
 step object "$t/bwa.rto" $opt "${interfaces[@]}" "$t/bwa.rtb" "${exports[@]}"
 image=()
 if [ $crate = bwa ]; then

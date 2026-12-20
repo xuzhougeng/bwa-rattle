@@ -1,0 +1,185 @@
+//! 两处“跟已有的每一个比较”：一条链与留下的各条链的重叠（mem_chain_flt），
+//! 一个种子落在哪些比对区域里（mem_chain2aln）。重复序列里两者都很多，一次比 8 个或 4 个。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+const LANES: usize = 8;
+type Ints = Simd<i32, LANES>;
+type Floats = Simd<f32, LANES>;
+
+/// 8 条留下的链。空位的 begin 比任何 end 都大，所以不与谁重叠
+#[derive(Clone, Copy)]
+struct Eight {
+    begin: Ints,
+    end: Ints,
+    /// 不是 ALT 的为 -1
+    main: Ints,
+    weight: Ints,
+    /// weight * drop_ratio
+    limit: Floats,
+    /// 被它遮住的第一条链，没有则为 -1
+    first: Ints,
+}
+
+fn empty() -> Eight {
+    Eight {
+        begin: Ints::splat(i32::MAX),
+        end: Ints::splat(0),
+        main: Ints::splat(0),
+        weight: Ints::splat(0),
+        limit: Floats::splat(0.0),
+        first: Ints::splat(-1),
+    }
+}
+
+#[derive(Drop)]
+pub struct Rules {
+    pub mask_level: f32,
+    pub drop_ratio: f32,
+    pub max_gap: i32,
+    /// 至少要重这么多才算遮住
+    pub margin: i32,
+}
+
+#[derive(Drop)]
+pub struct Kept {
+    blocks: Vec<Eight>,
+    n: usize,
+}
+
+impl Kept {
+    pub fn new() -> Kept {
+        Kept { blocks: Vec::new(), n: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.n = 0;
+    }
+
+    pub fn push(&mut self, begin: i32, end: i32, is_alt: bool, weight: i32, rules: &Rules) {
+        let (block, lane) = (self.n / LANES, self.n % LANES);
+        if lane == 0 {
+            self.blocks.push(empty());
+        }
+        let b = unsafe { &mut *self.blocks.as_mut_ptr().add(block) };
+        b.begin[lane] = begin;
+        b.end[lane] = end;
+        b.main[lane] = if is_alt { 0 } else { -1 };
+        b.weight[lane] = weight;
+        b.limit[lane] = weight as f32 * rules.drop_ratio;
+        self.n += 1;
+    }
+
+    /// 第 i 条链依次与留下的各条比较，到遮住它的那条为止。
+    /// 返回 [有没有大段重叠, 有没有被遮住]，并给重叠的那些记下 `first`
+    pub fn compare(&mut self, i: i32, begin: i32, end: i32, is_alt: bool, weight: i32, rules: &Rules) -> [bool; 2] {
+        let (b, e) = (Ints::splat(begin), Ints::splat(end));
+        let len = Ints::splat(end - begin);
+        let weights = Ints::splat(weight);
+        let weight_f = Floats::splat(weight as f32);
+        let mask_level = Floats::splat(rules.mask_level);
+        let max_gap = Ints::splat(rules.max_gap);
+        let margin = Ints::splat(rules.margin);
+        let any = Ints::splat(if is_alt { -1 } else { 0 });
+        let mut large = false;
+        let n = self.blocks.len();
+        let blocks = self.blocks.as_mut_ptr();
+        let mut k = 0usize;
+        while k < n {
+            let it = unsafe { &mut *blocks.add(k) };
+            let from = it.begin.simd_max(b);
+            let to = it.end.simd_min(e);
+            let shorter = (it.end - it.begin).simd_min(len);
+            let enough = (to - from).cast::<f32>().simd_ge(shorter.cast::<f32>() * mask_level);
+            let overlap = to.simd_gt(from)
+                & (it.main | any).simd_ne(Ints::splat(0))
+                & shorter.simd_lt(max_gap)
+                & enough;
+            let mut lanes = overlap.to_bitmask();
+            if lanes != 0 {
+                large = true;
+                let shadows = overlap & weight_f.simd_lt(it.limit) & (it.weight - weights).simd_ge(margin);
+                let found = shadows.to_bitmask();
+                if found != 0 {
+                    // 到第一条遮住它的为止
+                    lanes &= found ^ (found - 1);
+                }
+                while lanes != 0 {
+                    let lane = lanes.trailing_zeros() as usize;
+                    lanes &= lanes - 1;
+                    if it.first[lane] < 0 {
+                        it.first[lane] = i;
+                    }
+                }
+                if found != 0 {
+                    return [true, true];
+                }
+            }
+            k += 1;
+        }
+        [large, false]
+    }
+
+    /// 第 k 条留下的链的 `first`
+    pub fn first(&self, k: usize) -> i32 {
+        self.blocks[k / LANES].first[k % LANES]
+    }
+}
+
+type Longs = Simd<i64, 4>;
+
+/// 一条 read 已有的各个比对区域在参考上的范围
+#[derive(Drop)]
+pub struct Spans {
+    begin: Vec<i64>,
+    end: Vec<i64>,
+}
+
+impl Spans {
+    pub fn new() -> Spans {
+        Spans { begin: Vec::new(), end: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.begin.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.begin.clear();
+        self.end.clear();
+    }
+
+    pub fn push(&mut self, begin: i64, end: i64) {
+        self.begin.push(begin);
+        self.end.push(end);
+    }
+
+    /// 从第 i 个起，第一个包含 [begin, end) 的；没有则返回总数
+    pub fn around(&self, i: usize, begin: i64, end: i64) -> usize {
+        let n = self.begin.len();
+        let (b, e) = (self.begin.as_ptr(), self.end.as_ptr());
+        let (begins, ends) = (Longs::splat(begin), Longs::splat(end));
+        let mut i = i;
+        unsafe {
+            while i + 4 <= n {
+                let outside = (b.add(i) as *const Longs).read_unaligned().simd_gt(begins)
+                    | ends.simd_gt((e.add(i) as *const Longs).read_unaligned());
+                let inside = !outside.to_bitmask() & 15;
+                if inside != 0 {
+                    return i + inside.trailing_zeros() as usize;
+                }
+                i += 4;
+            }
+            while i < n {
+                if *b.add(i) <= begin && end <= *e.add(i) {
+                    return i;
+                }
+                i += 1;
+            }
+        }
+        n
+    }
+}

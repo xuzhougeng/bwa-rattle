@@ -264,7 +264,8 @@ impl Source {
     fn accept(&mut self, entry: u16) -> Step<usize> {
         let l = (entry & 15) as u32;
         if l == 0 {
-            return Err(if self.at_eof && self.n_bits < 15 { Stop::Truncated } else { Stop::Invalid("invalid code") });
+            // 只有空表和仅含一个码的表才有空格，看一位就知道
+            return Err(if self.n_bits == 0 { Stop::Truncated } else { Stop::Invalid("invalid code") });
         }
         if l > self.n_bits {
             return Err(Stop::Truncated);
@@ -413,28 +414,36 @@ impl Source {
         if self.crc_table.is_empty() {
             self.crc_table = crc_tables();
         }
-        self.take(16)?;
-        if self.byte()? != 8 {
+        // 读过的头部，留着算校验和
+        let mut head = Vec::new();
+        self.copy(2, &mut head)?;
+        self.copy(2, &mut head)?;
+        if head[2] != 8 {
             return Err(Stop::Invalid("unknown compression method"));
         }
-        let flags = self.byte()?;
+        let flags = head[3];
         if flags & 0xe0 != 0 {
             return Err(Stop::Invalid("unknown header flags set"));
         }
-        self.take(24)?;
-        self.take(24)?; // 时间、XFL、OS
+        self.copy(6, &mut head)?; // 时间、XFL、OS
         if flags & 4 != 0 {
-            for _ in 0..self.take(16)? {
-                self.byte()?;
-            }
+            let at = head.len();
+            self.copy(2, &mut head)?;
+            let len = head[at] as usize | (head[at + 1] as usize) << 8;
+            self.copy(len, &mut head)?;
         }
         for flag in [8, 16] {
             if flags & flag != 0 {
-                while self.byte()? != 0 {}
+                loop {
+                    self.copy(1, &mut head)?;
+                    if head[head.len() - 1] == 0 {
+                        break;
+                    }
+                }
             }
         }
-        if flags & 2 != 0 {
-            self.take(16)?;
+        if flags & 2 != 0 && self.take(16)? != update_crc(&self.crc_table, 0, &head) & 0xffff {
+            return Err(Stop::Invalid("header crc mismatch"));
         }
         self.crc = 0;
         self.total = 0;
@@ -443,13 +452,23 @@ impl Source {
         Ok(())
     }
 
+    /// 再读 n 个字节，接到 `to` 后面
+    fn copy(&mut self, n: usize, to: &mut Vec<u8>) -> Step<()> {
+        for _ in 0..n {
+            let b = self.byte()?;
+            to.push(b as u8);
+        }
+        Ok(())
+    }
+
     fn trailer(&mut self) -> Step<()> {
         self.take(self.n_bits % 8)?;
+        // 读到一项就核对一项：后面截断了，前面的错也要先报
         let crc = self.take(16)? | self.take(16)? << 16;
-        let total = self.take(16)? | self.take(16)? << 16;
         if crc != self.crc {
             return Err(Stop::Invalid("incorrect data check"));
         }
+        let total = self.take(16)? | self.take(16)? << 16;
         if total != self.total {
             return Err(Stop::Invalid("incorrect length check"));
         }
@@ -502,10 +521,11 @@ impl Source {
                     }
                     let (value, repeat) = match symbol {
                         16 => {
+                            let more = self.take(2)?;
                             if i == 0 {
                                 return Err(Stop::Invalid("invalid bit length repeat"));
                             }
-                            (lengths[i - 1], 3 + self.take(2)?)
+                            (lengths[i - 1], 3 + more)
                         }
                         17 => (0, 3 + self.take(3)?),
                         _ => (0, 11 + self.take(7)?),

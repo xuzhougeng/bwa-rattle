@@ -13,9 +13,10 @@
 //! 普通 Rattle（.rt），--unproved 构建里没有检查；`as` 只能用在值不变的转换上。
 
 use std::mem::MaybeUninit;
+use std::simd::prelude::*;
 
-use crate::bases::common;
-use crate::rank::Rank;
+use crate::bases::{base, common};
+use crate::rank::{Rank, Samples};
 
 /// bwtintv_t。x 是两条链上的起点和大小，info 是查询上的起止（起点<<32 | 终点）。
 /// 放进结果时 x[1] 为 LOCATED 的，x[0] 已经是坐标而不是后缀数组的行号。
@@ -39,41 +40,131 @@ impl Intv {
 
 pub const LOCATED: u64 = u64::MAX;
 
-/// 长为 k 的每种序列的区间；下标是 2-bit 编码，首个碱基在最高位
+/// 起始表：长为 k 的每种序列在后缀数组里从哪一行开始；下标是 2-bit 编码，首个碱基在最高位。
+///
+/// 只存起点，大小由下一项减出来，反向的起点在反向互补序列那一项里，所以一项只要 4 个字节。前 k-j 个碱基相同的
+/// 4^j 项连在一起，于是从同一条缓存线还能读出短一两个碱基时的大小。
+/// 唯一的例外是全文最后不足 k 个碱基的那几个后缀：它们排在补 A 的那一项之前，会混进边界里。`odd` 记着这些边界。
 #[derive(Drop)]
 pub struct Kmers {
     pub k: usize,
-    pub table: Vec<[u64; 3]>,
+    /// 4^k + 1 项，行号的低 `shift` 位
+    pub starts: Vec<u32>,
+    /// 行号每增加 2^shift 时的第一个下标。shift 平时是 32，只有对拍时才用小的
+    pub wraps: Vec<usize>,
+    pub shift: u32,
+    /// 有例外的边界所在的块，每块 16 项
+    pub odd: [u32; 16],
 }
 
-/// 表里的一项：区间，同 bwt_extend 的 x
-pub type Entry = [u64; 3];
+/// 起始表最多管这么多个碱基
+pub const MAX_KMER: usize = 11;
 
-/// 单个碱基的表
-pub fn singles(rank: &Rank) -> Vec<Entry> {
+/// 单个碱基的起点
+pub fn singles(rank: &Rank) -> Vec<u64> {
     let l2 = &rank.l2;
-    let mut table = Vec::with_capacity(4);
-    let mut c = 0;
-    while c < 4 {
-        table.push([l2[c] + 1, l2[3 - c] + 1, l2[c + 1] - l2[c]]);
-        c += 1;
-    }
-    table
+    vec![l2[0] + 1, l2[1] + 1, l2[2] + 1, l2[3] + 1]
 }
 
-/// 把表的一段 `from` 加长一个碱基，写进 `to`（四倍长）。各段互不相干，可以分头做
-pub fn lengthen(rank: &Rank, from: &[Entry], to: &mut [MaybeUninit<Entry>]) {
-    let mut i = 0;
-    while i < from.len() {
-        let x = from[i];
-        let all = if x[2] == 0 { [[0; 3]; 4] } else { rank.extend_all([x[1], x[0], x[2]]) };
-        let mut c = 0;
-        while c < 4 {
-            let r = all[3 - c];
-            to[i * 4 + c].write(if r[2] == 0 { [0; 3] } else { [r[1], r[0], r[2]] });
-            c += 1;
+macro_rules! prepend {
+    ($name:ident $T:ident $mask:expr) => {
+        /// 在表的一段 `from` 的各项前面加一个碱基，按加的是哪一个写进 `to`，每份与 `from` 一样长。
+        /// 各段互不相干，可以分头做；`from` 是递增的，所以读 BWT 也是顺着读
+        pub fn $name(rank: &Rank, from: &[u64], to: &mut [&mut [MaybeUninit<$T>]; 4]) {
+            let mut i = 0;
+            while i < from.len() {
+                let n = rank.at_least(from[i] - 1);
+                let mut c = 0;
+                while c < 4 {
+                    let row = rank.l2[c] + 1 + (n[c] - n[c + 1]);
+                    unsafe { to.as_mut_ptr().add(c).read().as_mut_ptr().add(i).write(MaybeUninit::new((row & $mask) as $T)) };
+                    c += 1;
+                }
+                i += 1;
+            }
         }
-        i += 1;
+    };
+}
+prepend!(prepend_u64 u64 u64::MAX);
+prepend!(prepend_u32 u32 u32::MAX as u64);
+
+impl Kmers {
+    /// `starts` 是长为 k 的表，还没有末尾的一项；`shorter` 是长为 k-1 的表（k 为 1 时不用）
+    pub fn new(rank: &Rank, k: usize, mut starts: Vec<u32>, shorter: &[u64], shift: u32) -> Kmers {
+        let rows = rank.l2[4] + 1;
+        starts.push((rows & u32::MAX as u64) as u32);
+        // 行号够大时，找出每次进位的地方
+        let start = |i: usize| {
+            if i + 1 == starts.len() {
+                return rows;
+            }
+            let c = i >> (2 * (k - 1));
+            let n = if k == 1 { [0; 5] } else { rank.at_least(shorter[i & ((1 << (2 * (k - 1))) - 1)] - 1) };
+            rank.l2[c] + 1 + (n[c] - n[c + 1])
+        };
+        let mut wraps = Vec::new();
+        let mut next = 1u64 << shift;
+        while next <= rows {
+            let (mut low, mut high) = (0usize, starts.len() - 1);
+            while low < high {
+                let mid = (low + high) / 2;
+                if start(mid) >= next { high = mid; } else { low = mid + 1; }
+            }
+            wraps.push(low);
+            next += 1 << shift;
+        }
+        if shift < 32 {
+            let mut i = 0;
+            while i < starts.len() {
+                starts[i] &= (1 << shift) - 1;
+                i += 1;
+            }
+        }
+        // 第 0 行是空后缀，沿着它往前走，依次是最后 1、2……个碱基
+        let mut odd = [u32::MAX; 16];
+        let (mut row, mut code, mut n) = (0u64, 0usize, 1usize);
+        while n < k {
+            row = rank.back(row);
+            if row == 0 {
+                break; // 全文不到 k 个碱基
+            }
+            let mut c = 0;
+            while row > rank.l2[c + 1] {
+                c += 1;
+            }
+            code |= c << (2 * (n - 1));
+            odd[n] = (code << (2 * (k - n)) >> 4) as u32;
+            n += 1;
+        }
+        Kmers { k, starts, wraps, shift, odd }
+    }
+
+    #[inline(always)]
+    fn start(&self, i: usize) -> u64 {
+        let mut row = unsafe { *self.starts.as_ptr().add(i) } as u64;
+        if self.wraps.len() > 0 {
+            let mut j = 0;
+            while j < self.wraps.len() && i >= self.wraps[j] {
+                row += 1 << self.shift;
+                j += 1;
+            }
+        }
+        row
+    }
+
+    /// 编码为 `code` 的一项和它后面 16 项以内的边界都没有例外
+    #[inline(always)]
+    fn regular(&self, code: usize) -> bool {
+        let block = Simd::<u32, 16>::splat((code >> 4) as u32);
+        let odd = Simd::from_array(self.odd);
+        !(odd.simd_eq(block) | odd.simd_eq(block + Simd::splat(1))).any()
+    }
+
+    /// 编码为 code 的序列去掉最后 j 个碱基以后出现几次。要 `regular`
+    #[inline(always)]
+    fn size(&self, code: usize, j: usize) -> u64 {
+        let from = code >> (2 * j) << (2 * j);
+        self.start(from + (1 << (2 * j))) - self.start(from)
     }
 }
 
@@ -81,8 +172,7 @@ pub fn lengthen(rank: &Rank, from: &[Entry], to: &mut [MaybeUninit<Entry>]) {
 pub struct Finder<'a> {
     pub rank: &'a Rank,
     pub kmers: &'a Kmers,
-    pub sa: &'a [u64],
-    pub sa_shift: u32,
+    pub sa: &'a Samples,
     /// 2-bit 参考序列（正链）和它的长度
     pub pac: &'a [u8],
     pub l_pac: u64,
@@ -135,6 +225,8 @@ struct Lane {
 /// 停下来等什么
 #[derive(Clone, Copy, Drop)]
 enum State {
+    /// 什么也不等
+    Begin,
     /// 起始表，向左延伸用
     Table,
     /// 向左延伸一步
@@ -181,7 +273,47 @@ enum Go {
 }
 
 /// 同时推进的 read 数
-const LANES: usize = 32;
+const LANES: usize = 64;
+
+const STATES: usize = 10;
+const LEFT: usize = 0;
+const RIGHT: usize = 1;
+const SCAN: usize = 2;
+
+/// 各种状态各有哪些车道
+#[derive(Clone, Copy, Drop)]
+struct Groups {
+    of: [[u8; LANES]; STATES],
+    n: [usize; STATES],
+}
+
+impl Groups {
+    #[inline(always)]
+    fn push(&mut self, state: State, lane: usize) {
+        let s = match state {
+            State::Left => LEFT,
+            State::Right => RIGHT,
+            State::Scan => SCAN,
+            State::Begin => 3,
+            State::Table => 4,
+            State::Walk => 5,
+            State::Sample => 6,
+            State::Compare => 7,
+            State::ScanTable => 8,
+            State::Done => 9,
+        };
+        self.stay(s, lane);
+    }
+
+    #[inline(always)]
+    fn stay(&mut self, s: usize, lane: usize) {
+        unsafe {
+            let n = self.n.as_mut_ptr().add(s);
+            *(self.of.as_mut_ptr().add(s) as *mut u8).add(*n) = lane as u8;
+            *n += 1;
+        }
+    }
+}
 
 impl<'a> Finder<'a> {
     #[inline(always)]
@@ -190,27 +322,45 @@ impl<'a> Finder<'a> {
         unsafe { [*l2.add(c) + 1, *l2.add(3 - c) + 1, *l2.add(c + 1) - *l2.add(c)] }
     }
 
-    /// q[from, from+k) 在表里的位置；有 N 时没有
+    /// 准备查 q[from, from+k) 的起始表，编码先放在 x 里；有 N 时不行
     #[inline(always)]
-    fn entry(&self, q: &[u8], from: usize) -> Option<*const [u64; 3]> {
-        let (mut code, mut bad) = (0usize, 0usize);
-        let mut i = from;
-        while i < from + self.kmers.k {
-            let c = at(q, i);
+    fn look_up(&self, q: &[u8], from: usize, lane: &mut Lane) -> bool {
+        let (mut code, mut reverse, mut bad) = (0usize, 0usize, 0usize);
+        let k = self.kmers.k;
+        let mut i = 0;
+        // 一次 4 个：乘法把各字节的低两位移到一起
+        while i + 4 <= k {
+            let four = unsafe { (q.as_ptr().add(from + i) as *const u32).read_unaligned() } as u64;
+            code = code << 8 | (four * (1 << 30 | 1 << 20 | 1 << 10 | 1) >> 24 & 255) as usize;
+            let paired = !four & 0x03030303;
+            reverse |= ((paired * (1 << 24 | 1 << 18 | 1 << 12 | 1 << 6) >> 24 & 255) as usize) << (2 * i);
+            bad |= (four & 0xfcfcfcfc) as usize;
+            i += 4;
+        }
+        while i < k {
+            let c = at(q, from + i);
             code = code << 2 | c & 3;
-            bad |= c;
+            reverse |= (3 - (c & 3)) << (2 * i);
+            bad |= c & 0xfc;
             i += 1;
         }
-        if bad > 3 { None } else { Some(unsafe { self.kmers.table.as_ptr().add(code) }) }
+        if bad != 0 {
+            return false;
+        }
+        let starts = self.kmers.starts.as_ptr();
+        lane.x = [code as u64, reverse as u64, 0];
+        // 反向的那一项读整块
+        lane.wants = unsafe { (starts.add(code) as *const u8, starts.add(reverse & !15) as *const u8) };
+        true
     }
 
     /// 查坐标的下一步要读哪里
     #[inline(always)]
     fn walk(&self, lane: &mut Lane) {
         let k = lane.x[0];
-        if k & ((1u64 << self.sa_shift) - 1) == 0 {
+        if self.sa.has(k) {
             lane.state = State::Sample;
-            let p = unsafe { self.sa.as_ptr().add((k >> self.sa_shift) as usize) as *const u8 };
+            let p = self.sa.needs(k);
             lane.wants = (p, p);
         } else {
             lane.state = State::Walk;
@@ -223,36 +373,27 @@ impl<'a> Finder<'a> {
     #[inline(always)]
     fn step(&self, r: &Rounds, q: &[u8], lane: &mut Lane, out: &mut Vec<Intv>) {
         let k = self.kmers.k;
-        let mut go = match lane.state {
+        let go = match lane.state {
+            State::Begin => Go::Start,
             State::Table => {
-                let x = unsafe { *(lane.wants.0 as *const [u64; 3]) };
-                if x[2] >= lane.min_occ {
-                    lane.x = x;
+                let (code, reverse) = (lane.x[0] as usize, lane.x[1] as usize);
+                let table = self.kmers;
+                let size = table.size(reverse, 0);
+                if !table.regular(reverse) {
+                    Go::Plain
+                } else if size >= lane.min_occ {
+                    lane.x = [table.start(code), table.start(reverse), size];
                     lane.b = lane.end - k;
                     Go::More
-                } else {
-                    Go::Plain
-                }
-            }
-            State::Left => {
-                let longer = self.rank.extend(lane.x, at(q, lane.b - 1));
-                if longer[2] < lane.min_occ {
+                } else if k > 2 && table.size(reverse, 1) >= lane.min_occ {
+                    // 到此为止，这时只用得到起点
+                    lane.b = lane.end - (k - 1);
+                    Go::LeftDone
+                } else if k > 2 && table.size(reverse, 2) >= lane.min_occ {
+                    lane.b = lane.end - (k - 2);
                     Go::LeftDone
                 } else {
-                    lane.x = longer;
-                    lane.b -= 1;
-                    Go::More
-                }
-            }
-            State::Right => {
-                let x = lane.x;
-                let [x1, x0, size] = self.rank.extend([x[1], x[0], x[2]], 3 - at(q, lane.e));
-                if size < lane.min_occ {
-                    Go::Found
-                } else {
-                    lane.x = [x0, x1, size];
-                    lane.e += 1;
-                    Go::Forward
+                    Go::Plain
                 }
             }
             State::Walk => {
@@ -262,9 +403,9 @@ impl<'a> Finder<'a> {
                 return;
             }
             State::Sample => {
-                let pos = lane.steps.wrapping_add(unsafe { *(lane.wants.0 as *const u64) });
+                let pos = self.sa.get(lane.x[0], lane.steps);
                 lane.x = [pos, LOCATED, 1];
-                let p = pos + (lane.e - lane.from) as u64;
+                let p = pos + (lane.e - lane.b) as u64;
                 let p = if p < self.l_pac { p } else if p < 2 * self.l_pac { 2 * self.l_pac - 1 - p } else { 0 };
                 let p = unsafe { self.pac.as_ptr().add((p >> 2) as usize) };
                 lane.wants = (p, p);
@@ -272,37 +413,45 @@ impl<'a> Finder<'a> {
                 return;
             }
             State::Compare => {
-                lane.e += common(self.pac, self.l_pac, lane.x[0] + (lane.e - lane.from) as u64, q, lane.e);
-                Go::Found
+                // 还没盖住 from 的，先往左比
+                while lane.b > lane.from && lane.x[0] > 0 && base(self.pac.as_ptr(), self.l_pac, lane.x[0] - 1) == at(q, lane.b - 1) as u8 {
+                    lane.x[0] -= 1;
+                    lane.b -= 1;
+                }
+                if lane.b > lane.from {
+                    Go::LeftDone
+                } else {
+                    lane.e += common(self.pac, self.l_pac, lane.x[0] + (lane.e - lane.from) as u64, q, lane.e);
+                    Go::Found
+                }
             }
             State::ScanTable => {
-                let x = unsafe { *(lane.wants.0 as *const [u64; 3]) };
-                if x[2] > 0 {
-                    lane.x = x;
+                let (code, reverse) = (lane.x[0] as usize, lane.x[1] as usize);
+                if self.kmers.regular(reverse) {
+                    lane.x = [self.kmers.start(code), self.kmers.start(reverse), self.kmers.size(reverse, 0)];
                     lane.e = lane.b + k;
                     Go::ScanMore
                 } else {
                     Go::ScanPlain
                 }
             }
-            State::Scan => {
-                let x = lane.x;
-                let [x1, x0, size] = self.rank.extend([x[1], x[0], x[2]], 3 - at(q, lane.e));
-                lane.x = [x0, x1, size];
-                lane.e += 1;
-                Go::ScanCheck
-            }
-            State::Done => return,
+            // 另有 left、right、scan
+            State::Left | State::Right | State::Scan | State::Done => return,
         };
+        self.run(r, q, lane, out, go);
+    }
+
+    /// 从 `go` 起做到下次要读内存为止
+    #[inline(never)]
+    fn run(&self, r: &Rounds, q: &[u8], lane: &mut Lane, out: &mut Vec<Intv>, go: Go) {
+        let k = self.kmers.k;
+        let mut go = go;
         loop {
             go = match go {
                 Go::Start => {
-                    if lane.end - lane.limit >= k {
-                        if let Some(p) = self.entry(q, lane.end - k) {
-                            lane.wants = (p as *const u8, p as *const u8);
-                            lane.state = State::Table;
-                            return;
-                        }
+                    if lane.end - lane.limit >= k && self.look_up(q, lane.end - k, lane) {
+                        lane.state = State::Table;
+                        return;
                     }
                     Go::Plain
                 }
@@ -318,6 +467,15 @@ impl<'a> Finder<'a> {
                     }
                 }
                 Go::More => {
+                    if lane.x[2] == 1 && lane.min_occ == 1 && lane.b > lane.limit && self.sa.shift <= 3 {
+                        if let Then::Cover = lane.then {
+                            // 只剩一处，盖住了也要查坐标；平均走 2^shift 步，不远的话不如现在就查
+                            lane.e = lane.end;
+                            lane.steps = 0;
+                            self.walk(lane);
+                            return;
+                        }
+                    }
                     if lane.b > lane.limit && at(q, lane.b - 1) <= 3 {
                         lane.wants = self.rank.needs(lane.x[0], lane.x[2]);
                         lane.state = State::Left;
@@ -413,14 +571,11 @@ impl<'a> Finder<'a> {
                         lane.state = State::Done;
                         return;
                     }
-                    match self.entry(q, lane.b) {
-                        Some(p) => {
-                            lane.wants = (p as *const u8, p as *const u8);
-                            lane.state = State::ScanTable;
-                            return;
-                        }
-                        None => Go::ScanPlain,
+                    if self.look_up(q, lane.b, lane) {
+                        lane.state = State::ScanTable;
+                        return;
                     }
+                    Go::ScanPlain
                 }
                 Go::ScanPlain => {
                     lane.x = self.single(at(q, lane.b));
@@ -481,7 +636,7 @@ impl<'a> Finder<'a> {
     /// 几乎每一步都要等内存，所以同时推进多条：先用一个很短的循环把各条要读的地方都碰一下，
     /// 让等待重叠，再逐条往下算。返回值没有意义，只是免得编译器去掉那些读。
     pub fn collect(&self, r: &Rounds, reads: &[&[u8]], out: &mut [Vec<Intv>]) -> u64 {
-        let nowhere = self.kmers.table.as_ptr() as *const u8;
+        let nowhere = self.kmers.starts.as_ptr() as *const u8;
         let idle = Lane {
             id: 0,
             state: State::Done,
@@ -500,39 +655,121 @@ impl<'a> Finder<'a> {
             steps: 0,
         };
         let mut lanes = [idle; LANES];
+        // 按在等什么分组，同组的一起推进：走的分支相同，猜得准。now 是这一轮的，later 是下一轮的
+        let mut now = Groups { of: [[0; LANES]; STATES], n: [0; STATES] };
+        let mut later = now;
         let (mut active, mut next) = (0usize, 0usize);
-        let mut sink = 0u64;
         while active < LANES && next < reads.len() {
             lanes[active] = self.first(r, reads, next, idle);
+            later.push(lanes[active].state, active);
             active += 1;
             next += 1;
         }
+        let mut sink = 0u64;
         while active > 0 {
-            let mut i = 0;
-            while i < active {
-                let (p, q) = lanes[i].wants;
-                sink = sink.wrapping_add(unsafe { *p as u64 }).wrapping_add(unsafe { *q as u64 });
-                i += 1;
+            now = later;
+            later.n = [0; STATES];
+            let mut s = 0;
+            while s < STATES {
+                let mut i = 0;
+                while i < now.n[s] {
+                    let (p, q) = lanes[now.of[s][i] as usize].wants;
+                    sink = sink.wrapping_add(unsafe { *p as u64 }).wrapping_add(unsafe { *q as u64 });
+                    i += 1;
+                }
+                s += 1;
             }
-            let mut i = 0;
-            while i < active {
-                let lane = &mut lanes[i];
-                let id = lane.id;
-                self.step(r, reads[id], lane, &mut out[id]);
-                if let State::Done = lane.state {
-                    if next < reads.len() {
-                        lanes[i] = self.first(r, reads, next, idle);
-                        next += 1;
-                    } else {
-                        active -= 1;
-                        lanes[i] = lanes[active];
+            s = 0;
+            while s < STATES {
+                let mut i = 0;
+                while i < now.n[s] {
+                    let at = now.of[s][i] as usize;
+                    i += 1;
+                    let lane = unsafe { &mut *lanes.as_mut_ptr().add(at) };
+                    let (q, out) = unsafe { (*reads.as_ptr().add(lane.id), &mut *out.as_mut_ptr().add(lane.id)) };
+                    // 最常见的几种先试着原地走一步
+                    let moved = match s {
+                        LEFT => self.left(r, q, lane, out),
+                        RIGHT => self.right(r, q, lane, out),
+                        SCAN => self.scan(r, q, lane, out),
+                        _ => {
+                            self.step(r, q, lane, out);
+                            true
+                        }
+                    };
+                    if !moved {
+                        later.stay(s, at);
                         continue;
                     }
+                    if let State::Done = lane.state {
+                        if next == reads.len() {
+                            active -= 1;
+                            continue;
+                        }
+                        *lane = self.first(r, reads, next, idle);
+                        next += 1;
+                    }
+                    later.push(lane.state, at);
                 }
-                i += 1;
+                s += 1;
             }
         }
         sink
+    }
+
+    /// State::Left 的一步。返回 false 表示接着向左
+    #[inline(always)]
+    fn left(&self, r: &Rounds, q: &[u8], lane: &mut Lane, out: &mut Vec<Intv>) -> bool {
+        let longer = self.rank.extend(lane.x, at(q, lane.b - 1));
+        let go = if longer[2] < lane.min_occ {
+            Go::LeftDone
+        } else {
+            lane.x = longer;
+            lane.b -= 1;
+            if longer[2] > 1 && lane.b > lane.limit && at(q, lane.b - 1) <= 3 {
+                lane.wants = self.rank.needs(longer[0], longer[2]);
+                return false;
+            }
+            Go::More
+        };
+        self.run(r, q, lane, out, go);
+        true
+    }
+
+    /// State::Right 的一步。返回 false 表示接着向右
+    #[inline(always)]
+    fn right(&self, r: &Rounds, q: &[u8], lane: &mut Lane, out: &mut Vec<Intv>) -> bool {
+        let x = lane.x;
+        let [x1, x0, size] = self.rank.extend([x[1], x[0], x[2]], 3 - at(q, lane.e));
+        let go = if size < lane.min_occ {
+            Go::Found
+        } else {
+            lane.x = [x0, x1, size];
+            lane.e += 1;
+            if size > 1 && lane.e < q.len() && at(q, lane.e) <= 3 {
+                lane.wants = self.rank.needs(x1, size);
+                return false;
+            }
+            Go::Forward
+        };
+        self.run(r, q, lane, out, go);
+        true
+    }
+
+    /// State::Scan 的一步。返回 false 表示接着向右
+    #[inline(always)]
+    fn scan(&self, r: &Rounds, q: &[u8], lane: &mut Lane, out: &mut Vec<Intv>) -> bool {
+        let x = lane.x;
+        let [x1, x0, size] = self.rank.extend([x[1], x[0], x[2]], 3 - at(q, lane.e));
+        lane.x = [x0, x1, size];
+        lane.e += 1;
+        let enough = size < r.max_occ && lane.e - lane.b > r.min_len;
+        if size > 1 && !enough && lane.e < q.len() && at(q, lane.e) <= 3 {
+            lane.wants = self.rank.needs(x1, size);
+            return false;
+        }
+        self.run(r, q, lane, out, Go::ScanCheck);
+        true
     }
 
     /// 一条 read 的起始状态。短于 min_len 的不会有种子，留在 Done，下一步就会换掉
@@ -543,25 +780,11 @@ impl<'a> Finder<'a> {
         lane.id = id;
         lane.last = q.len();
         if q.len() >= r.min_len {
-            // 借用“表里没有”的分支开始第一次向左延伸
             lane.end = r.min_len;
             lane.then = Then::Cover;
-            lane.state = State::Table;
             lane.min_occ = 1;
-            if let Some(p) = self.entry(q, lane.end - self.kmers.k) {
-                lane.wants = (p as *const u8, p as *const u8);
-            } else {
-                lane.wants = (self.empty(), self.empty());
-            }
+            lane.state = if self.look_up(q, lane.end - self.kmers.k, &mut lane) { State::Table } else { State::Begin };
         }
         lane
     }
-
-    /// 一个大小为 0 的表项
-    #[inline(always)]
-    fn empty(&self) -> *const u8 {
-        NOTHING.as_ptr() as *const u8
-    }
 }
-
-static NOTHING: [u64; 3] = [0; 3];

@@ -1,11 +1,12 @@
 //! 成链与链的过滤：bwamem.c 的 mem_chain 和 mem_chain_flt。
 
-use crate::btree::BTree;
+use crate::shelf::Shelf;
 use crate::fmindex::FmIndex;
 use crate::ksort;
 use crate::mems::{Intv, LOCATED};
 use crate::opts::MemOpt;
 use crate::out::{self, debug};
+use crate::overlap::{Kept, Rules};
 use crate::refseq::RefSeq;
 use crate::seed::{self, SeedBuf};
 
@@ -27,7 +28,6 @@ pub struct Chain {
     pub frac_rep: f32,
     weight: i32,
     kept: i32,
-    first: i32,
     qbeg: i32,
     qend: i32,
 }
@@ -48,11 +48,13 @@ const END: u32 = u32::MAX;
 pub struct ChainBuf {
     pub chains: Vec<Chain>,
     pub seeds: Vec<Seed>,
-    tree: BTree,
+    tree: Shelf,
     growing: Vec<Growing>,
     links: Vec<(Seed, u32)>,
     order: Vec<u32>,
-    kept: Vec<usize>,
+    kept: Kept,
+    /// `kept` 里各条是 `chains` 的第几条
+    kept_at: Vec<u32>,
 }
 
 impl ChainBuf {
@@ -60,11 +62,12 @@ impl ChainBuf {
         ChainBuf {
             chains: Vec::new(),
             seeds: Vec::new(),
-            tree: BTree::new(),
+            tree: Shelf::new(),
             growing: Vec::new(),
             links: Vec::new(),
             order: Vec::new(),
-            kept: Vec::new(),
+            kept: Kept::new(),
+            kept_at: Vec::new(),
         }
     }
 }
@@ -223,7 +226,6 @@ pub fn build(opt: &MemOpt, refseq: &RefSeq, seq: &[u8], found: &Located, i: usiz
             frac_rep,
             weight: 0,
             kept: 0,
-            first: -1,
             qbeg: g.first.qbeg,
             qend: g.last.qbeg + g.last.len,
         });
@@ -258,8 +260,7 @@ fn weight(seeds: &[Seed]) -> i32 {
 
 /// mem_chain_flt：丢掉被更重的链遮住的链
 pub fn filter(opt: &MemOpt, buf: &mut ChainBuf) {
-    let seeds = &buf.seeds;
-    let a = &mut buf.chains;
+    let ChainBuf { chains: a, seeds, kept, kept_at, .. } = buf;
     for c in a.iter_mut() {
         // C 里这个字段是 29 位
         c.weight = weight(&seeds[c.from..c.from + c.n]) & 0x1fffffff;
@@ -270,41 +271,25 @@ pub fn filter(opt: &MemOpt, buf: &mut ChainBuf) {
     }
     ksort::introsort(a, |x, y| x.weight > y.weight);
 
-    let kept = &mut buf.kept;
+    let rules = Rules {
+        mask_level: opt.mask_level,
+        drop_ratio: opt.drop_ratio,
+        max_gap: opt.max_chain_gap,
+        margin: opt.min_seed_len << 1,
+    };
     kept.clear();
-    kept.push(0);
-    a[0].kept = 3;
-    for i in 1..a.len() {
-        let mut large_overlap = false;
-        let mut shadowed = false;
-        let ci = a[i];
-        for k in 0..kept.len() {
-            let cj = &mut a[kept[k]];
-            let b_max = cj.qbeg.max(ci.qbeg);
-            let e_min = cj.qend.min(ci.qend);
-            if e_min > b_max && (!cj.is_alt || ci.is_alt) {
-                let min_l = (ci.qend - ci.qbeg).min(cj.qend - cj.qbeg);
-                if (e_min - b_max) as f32 >= min_l as f32 * opt.mask_level && min_l < opt.max_chain_gap {
-                    large_overlap = true;
-                    if cj.first < 0 {
-                        cj.first = i as i32; // 留下第一条被遮住的，mapQ 会更准
-                    }
-                    if (ci.weight as f32) < cj.weight as f32 * opt.drop_ratio
-                        && cj.weight - ci.weight >= opt.min_seed_len << 1
-                    {
-                        shadowed = true;
-                        break;
-                    }
-                }
-            }
-        }
+    kept_at.clear();
+    for (i, c) in a.iter_mut().enumerate() {
+        let [large_overlap, shadowed] = kept.compare(i as i32, c.qbeg, c.qend, c.is_alt, c.weight, &rules);
         if !shadowed {
-            kept.push(i);
-            a[i].kept = if large_overlap { 2 } else { 3 };
+            kept.push(c.qbeg, c.qend, c.is_alt, c.weight, &rules);
+            kept_at.push(i as u32);
+            c.kept = if large_overlap { 2 } else { 3 };
         }
     }
-    for k in 0..kept.len() {
-        let first = a[kept[k]].first;
+    // 留下每条链遮住的第一条，mapQ 会更准
+    for k in 0..kept_at.len() {
+        let first = kept.first(k);
         if first >= 0 {
             a[first as usize].kept = 1;
         }

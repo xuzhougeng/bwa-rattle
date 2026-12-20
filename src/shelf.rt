@@ -1,0 +1,102 @@
+//! 各条链按起点排好的次序：找前驱、插入、依次列出。
+//!
+//! 键都不同时，一个排好序的数组和 `BTree` 给出的结果一样，而找前驱可以不分支。重复键的先后取决于树的形状，
+//! 所以一旦插入重复的键，就按原来的次序重建成 `BTree`，以后都用它；条数太多、挪动数组不划算时也是这样。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use crate::btree::BTree;
+
+/// 数组里最多放这么多条
+const MOST: usize = 1024;
+
+#[derive(Drop)]
+pub struct Shelf {
+    keys: Vec<i64>,
+    values: Vec<u32>,
+    /// 上一次 `lower` 找到几个不大于它的键
+    at: usize,
+    tree: BTree,
+    planted: bool,
+}
+
+impl Shelf {
+    pub fn new() -> Shelf {
+        Shelf { keys: Vec::new(), values: Vec::new(), at: 0, tree: BTree::new(), planted: false }
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+        self.at = 0;
+        self.planted = false;
+    }
+
+    /// 键不大于 `key` 的最近一项的值
+    #[inline(always)]
+    pub fn lower(&mut self, key: i64) -> Option<u32> {
+        if self.planted {
+            return self.tree.lower(key);
+        }
+        let keys = self.keys.as_ptr();
+        let mut n = self.keys.len();
+        let mut at = 0usize;
+        if n == 0 {
+            self.at = 0;
+            return None;
+        }
+        // 答案是 at 或它以后的 n - 1 个之一，或者一个都没有
+        while n > 1 {
+            let half = n >> 1;
+            at += half & (0usize).wrapping_sub(unsafe { *keys.add(at + half) <= key } as usize);
+            n -= half;
+        }
+        at += unsafe { *keys.add(at) <= key } as usize;
+        self.at = at;
+        if at == 0 { None } else { Some(unsafe { *self.values.as_ptr().add(at - 1) }) }
+    }
+
+    /// 插入刚刚用 `lower` 找过的键。`value` 要依次是 0、1、2……
+    pub fn insert(&mut self, key: i64, value: u32) {
+        if !self.planted {
+            let at = self.at;
+            let n = self.keys.len();
+            if n < MOST && (at == 0 || unsafe { *self.keys.as_ptr().add(at - 1) } != key) {
+                self.keys.insert(at, key);
+                self.values.insert(at, value);
+                return;
+            }
+            self.plant();
+        }
+        self.tree.insert(key, value);
+    }
+
+    /// 改用树：按原来的次序重新插入
+    fn plant(&mut self) {
+        let n = self.keys.len();
+        let mut first: Vec<i64> = Vec::new();
+        first.resize(n, 0);
+        let mut k = 0usize;
+        while k < n {
+            first[self.values[k] as usize] = self.keys[k];
+            k += 1;
+        }
+        self.tree.clear();
+        k = 0;
+        while k < n {
+            self.tree.insert(first[k], k as u32);
+            k += 1;
+        }
+        self.planted = true;
+    }
+
+    /// 从小到大列出各项的值
+    pub fn in_order(&self, out: &mut Vec<u32>) {
+        if self.planted {
+            self.tree.in_order(out);
+        } else {
+            out.clear();
+            out.extend_from_slice(&self.values);
+        }
+    }
+}
