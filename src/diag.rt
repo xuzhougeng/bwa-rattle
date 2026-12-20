@@ -1,0 +1,363 @@
+//! 沿反对角线推进的延伸。结果的每个字段都与 `ksw::extend_scalar` 相同，只是 gscore 不大于 0 时
+//! 或者不大于 score - end_bonus 时，它和 gtle 没有意义（调用者也不用）；少数不能保证相同的情形返回 None。
+//!
+//! 一条反对角线上的格子互不依赖，所以不需要行内的前缀最大值。车道按行排：第 i 行总在第 i 个位置，
+//! 各行的最高分也就能逐车道累计。得分存的是减去 base 以后的值，这样 8 位数就放得下宽 100 的带：
+//!   - base 为 0 时，减到 0 为止正是原来的规则。C 每行只算到上一行最后一个非零格往右两格，
+//!     所以要记下每行最后一个非零格；它一次右移超过两格时 C 会漏算，放弃。
+//!   - 得分高了以后抬高 base，要求带内所有的 H 都高于它。低于 base 的 E 和 F 成了 0，
+//!     它们本来也不会被选中，以后只会更低。每 STEP 条反对角线核对一次，余量够这期间的下降。
+//!
+//! C 在查询走完以后还要往下算很多行。这里每核对一次，就求出没算完的格子以后最多能有多少分；
+//! 既超不过已有的最高分，又改变不了 gscore 的用法时就停。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+use crate::wide::{Answer, Costs};
+
+/// 查询反过来以后、目标之后要补的长度；补的编码要互不相同，也不同于碱基
+pub const MARGIN: usize = 64;
+pub const QUERY_PAD: u8 = 254;
+pub const TARGET_PAD: u8 = 255;
+
+const STEP: i32 = 8;
+
+#[inline(always)]
+fn higher(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+#[inline(always)]
+fn lower(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// 一条反对角线要用的各行。下标 0 是第 -1 行
+#[derive(Clone, Copy, Drop)]
+struct Rows<T> {
+    /// 上一条的 H 在 h1；再上一条的在 h2，算完换成这一条的
+    h1: *mut T,
+    h2: *mut T,
+    /// 第 i 格是进入第 i 行的 E
+    e: *mut T,
+    f: *mut T,
+    /// 各行的最高分，和它所在的列（减去行号，加带宽）
+    best: *mut T,
+    at: *mut T,
+    /// 各行最后一个非零格，记法同 at
+    last: *mut T,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Steps<V> {
+    matched: V,
+    bias: V,
+    oe_del: V,
+    e_del: V,
+    oe_ins: V,
+    e_ins: V,
+}
+
+macro_rules! kernel {
+    ($name:ident $sweep:ident $lowest:ident $T:ident $LANES:literal) => {
+        /// n 个数里最小的
+        #[inline(always)]
+        unsafe fn $lowest(p: *const $T, n: i32) -> i32 {
+            type V = Simd<$T, $LANES>;
+            if n < $LANES {
+                let mut low = $T::MAX as i32;
+                let mut k = 0;
+                while k < n {
+                    low = lower(low, unsafe { *p.add(k as usize) } as i32);
+                    k += 1;
+                }
+                return low;
+            }
+            let mut v = unsafe { (p.add((n - $LANES) as usize) as *const V).read_unaligned() };
+            let mut k = 0;
+            while k + $LANES < n {
+                v = v.simd_min(unsafe { (p.add(k as usize) as *const V).read_unaligned() });
+                k += $LANES;
+            }
+            v.reduce_min() as i32
+        }
+
+        /// 算第 lo 行起的 n 组车道。`q`、`t` 指向第 lo 行对应的碱基，`off` 是第 lo 行的列距。
+        /// 从后往前算，这样可以就地改写：每组只读更靠前的格子。
+        #[inline(always)]
+        unsafe fn $sweep<const TRACK: bool>(
+            r: Rows<$T>, s: Steps<Simd<$T, $LANES>>, q: *const $T, t: *const $T, lo: usize, n: usize, off: i32,
+        ) {
+            type V = Simd<$T, $LANES>;
+            let zero = V::splat(0);
+            let wide = V::splat(2 * $LANES);
+            let mut k = n * $LANES;
+            let twice = V::from_array(std::array::from_fn(|k| (2 * k) as $T));
+            // 带外的车道会绕回去，它们的值没有用
+            let start = (off - 2 * k as i32) & ($T::MAX as i32);
+            let mut column = V::splat(start as $T) - twice;
+            while k > 0 {
+                k -= $LANES;
+                column = column + wide;
+                unsafe {
+                    let load = |p: *const $T| (p as *const V).read_unaligned();
+                    let store = |p: *mut $T, v: V| (p as *mut V).write_unaligned(v);
+                    let i = lo + 1 + k;
+                    let same = load(q.add(k)).simd_eq(load(t.add(k))).select(s.matched, zero);
+                    let up = load(r.h2.add(i - 1));
+                    let m = up.simd_eq(zero).select(zero, up.saturating_add(same).saturating_sub(s.bias));
+                    let e = load(r.e.add(i));
+                    let f = load(r.f.add(i));
+                    let h = m.simd_max(e).simd_max(f);
+                    store(r.h2.add(i), h);
+                    store(r.e.add(i + 1), e.saturating_sub(s.e_del).simd_max(m.saturating_sub(s.oe_del)));
+                    store(r.f.add(i), f.saturating_sub(s.e_ins).simd_max(m.saturating_sub(s.oe_ins)));
+                    let best = load(r.best.add(i)).simd_max(h);
+                    store(r.best.add(i), best);
+                    store(r.at.add(i), best.simd_eq(h).select(column, load(r.at.add(i))));
+                    if TRACK {
+                        store(r.last.add(i), h.simd_eq(zero).select(load(r.last.add(i)), column));
+                    }
+                }
+            }
+        }
+
+        /// `codes` 是反过来的查询加 MARGIN 个 QUERY_PAD；`target` 的末尾也有 MARGIN 个 TARGET_PAD。两者都不能有 N。
+        /// 匹配得 `matched`，错配扣 `mismatch`。2 * w 要放得进一个车道，各罚分不超过 100。
+        /// 一旦 max_off 达到 `give_up` 就返回，这时其余字段没有意义。
+        pub fn $name(
+            space: &mut Vec<$T>, codes: &[u8], target: &[u8], matched: i32, mismatch: i32, costs: Costs, w: i32, h0: i32,
+            end_bonus: i32, give_up: i32,
+        ) -> Option<Answer> {
+            type V = Simd<$T, $LANES>;
+            let limit = $T::MAX as i32;
+            let qlen = (codes.len() - MARGIN) as i32;
+            let tlen = (target.len() - MARGIN) as i32;
+            if tlen == 0 {
+                return Some([h0, 0, 0, 0, -1, 0]);
+            }
+            let size = tlen as usize + 2 * MARGIN;
+            space.clear();
+            space.resize(size * 7, 0);
+            let mut k = 0;
+            while k < codes.len() {
+                space.push(codes[k] as $T);
+                k += 1;
+            }
+            k = 0;
+            while k < target.len() {
+                space.push(target[k] as $T);
+                k += 1;
+            }
+            let p = space.as_mut_ptr();
+            let load = |p: *const $T| unsafe { (p as *const V).read_unaligned() };
+            let mut r = unsafe {
+                Rows {
+                    h1: p, h2: p.add(size), e: p.add(size * 2), f: p.add(size * 3),
+                    best: p.add(size * 4), at: p.add(size * 5), last: p.add(size * 6),
+                }
+            };
+            let (q, t) = unsafe { (p.add(size * 7) as *const $T, p.add(size * 7 + codes.len()) as *const $T) };
+            let steps = Steps {
+                matched: V::splat((matched + mismatch) as $T),
+                bias: V::splat(mismatch as $T),
+                oe_del: V::splat(costs.oe_del as $T),
+                e_del: V::splat(costs.e_del as $T),
+                oe_ins: V::splat(costs.oe_ins as $T),
+                e_ins: V::splat(costs.e_ins as $T),
+            };
+            // 第 k 条反对角线在带内的行
+            let first = |k: i32| higher(higher(0, k - (qlen - 1)), (k - w + 1) >> 1);
+            let final_ = |k: i32| lower(lower(k, tlen - 1), (k + w) >> 1);
+            // 查询比带宽长，而第一行的初值在带外还没有降到 0：C 可能读到这些初值，除非每行都一直算到带边
+            let strict = qlen > w + 1 && h0 - costs.oe_ins - costs.e_ins * w > 0;
+            let dearest = higher(costs.oe_del, costs.oe_ins);
+            let slope = higher(costs.e_del, costs.e_ins);
+            // 一轮里最多走 STEP / 2 个匹配，加分时还要先加上 bias
+            let growth = matched * (STEP / 2 + 1) + mismatch;
+            let fall = mismatch * (STEP / 2) + 1;
+
+            let mut base = 0i32;
+            let mut track = true;
+            let (mut max, mut max_i, mut max_j, mut max_ie, mut gscore, mut max_off) =
+                (h0, -1i32, -1i32, -1i32, -1i32, 0i32);
+            let mut previous = qlen + w; // 上一行最后一个非零格
+            let mut k = 0i32;
+            loop {
+                let (lo, hi) = (first(k), final_(k));
+                if k - (qlen - 1) > hi {
+                    break; // 剩下的行整个在带外
+                }
+                if k % STEP == 0 {
+                    let from = higher(lo - 2, 0) as usize;
+                    let to = hi as usize + 2;
+                    let mut high = V::splat(0);
+                    let mut i = from;
+                    while i < to {
+                        high = high.simd_max(load(unsafe { r.best.add(i) }));
+                        i += $LANES;
+                    }
+                    let mut top = high.reduce_max() as i32;
+                    // 带内的 H 在这一轮里都不会低于 low - fall
+                    let mut low = i32::MAX;
+                    if k <= w + 1 {
+                        top = higher(top, h0 - base);
+                        low = h0 - dearest - slope * (k + STEP);
+                    }
+                    let mut back = 1;
+                    while back < 3 && k >= back {
+                        let (a, b) = (first(k - back), final_(k - back));
+                        let row = if back == 1 { r.h1 } else { r.h2 };
+                        if a <= b {
+                            low = lower(low, base + unsafe { $lowest(row.add(a as usize + 1), b - a + 1) });
+                        }
+                        back += 1;
+                    }
+                    // 没算完的格子都从最近两条反对角线（或矩阵外的初值）来，每多走一列最多加 matched 分
+                    let mut most = 0i32;
+                    if k <= w + 1 {
+                        let cheapest = lower(costs.oe_del, costs.oe_ins) + lower(costs.e_del, costs.e_ins) * (k - 2);
+                        most = higher(h0 - cheapest, 0) + qlen * matched;
+                    }
+                    if k >= 2 && max >= base + top && max >= most && gscore > 0 {
+                        let mut hope = V::splat(0);
+                        let mut back = 1;
+                        while back < 3 {
+                            let (a, b) = (first(k - back), final_(k - back));
+                            let row = if back == 1 { r.h1 } else { r.h2 };
+                            let mut i = a;
+                            while i <= b {
+                                // 第 i 行后面还有 rest 列
+                                let rest = qlen - 1 - (k - back - i);
+                                let mut gains = [0 as $T; $LANES];
+                                let mut l = 0;
+                                while l < $LANES {
+                                    gains[l] = lower((rest + l as i32) * matched, limit) as $T;
+                                    l += 1;
+                                }
+                                let here = load(unsafe { row.add(i as usize + 1) });
+                                let here = here.saturating_add(V::from_array(gains));
+                                hope = hope.simd_max(here);
+                                i += $LANES;
+                            }
+                            back += 1;
+                        }
+                        let hope = hope.reduce_max() as i32;
+                        most = higher(most, base + hope);
+                        if hope < limit && most <= max && (most < gscore || most <= max - end_bonus) {
+                            break;
+                        }
+                    }
+                    let raised = if top + growth > limit { base + top + growth - limit } else { base };
+                    if raised > 0 && low < raised + fall {
+                        return None;
+                    }
+                    if !track && low < fall {
+                        // 到上一条为止，各行都没有遇到过 0
+                        let mut i = first(k - 1);
+                        while i <= final_(k - 1) {
+                            unsafe { *r.last.add(i as usize + 1) = (k - 1 - 2 * i + w) as $T; }
+                            i += 1;
+                        }
+                    }
+                    track = low < fall;
+                    if raised > base {
+                        let by = V::splat(lower(raised - base, limit) as $T);
+                        let rows = [r.h1, r.h2, r.e, r.f, r.best];
+                        let mut k = 0;
+                        while k < 5 {
+                            let mut i = from;
+                            while i < to {
+                                unsafe {
+                                    let p = rows[k].add(i);
+                                    (p as *mut V).write_unaligned(load(p).saturating_sub(by));
+                                }
+                                i += $LANES;
+                            }
+                            k += 1;
+                        }
+                        base = raised;
+                    }
+                }
+                unsafe {
+                    // 矩阵外面的一行和一列
+                    if k <= w {
+                        let up = if k == 0 { h0 } else { higher(h0 - costs.oe_ins - costs.e_ins * (k - 1), 0) };
+                        let left = if k == 0 { h0 } else { higher(h0 - costs.oe_del - costs.e_del * (k - 1), 0) };
+                        *r.h2 = higher(up - base, 0) as $T;
+                        if k < tlen {
+                            *r.h2.add(k as usize) = higher(left - base, 0) as $T;
+                        }
+                    }
+                    // 右上方的邻居在带外
+                    if k - 2 * lo + 1 > w {
+                        *r.e.add(lo as usize + 1) = 0;
+                    }
+                    // 带宽为 0 时，隔一条才有格子
+                    if lo <= hi {
+                        let n = ((hi - lo) / $LANES + 1) as usize;
+                        let (q, t) = (q.add((qlen - 1 - k + lo) as usize), t.add(lo as usize));
+                        if track {
+                            $sweep::<true>(r, steps, q, t, lo as usize, n, k - 2 * lo + w);
+                        } else {
+                            $sweep::<false>(r, steps, q, t, lo as usize, n, k - 2 * lo + w);
+                        }
+                    }
+                    // 最后一格在带的左边，它的 E 不能传到带外
+                    if k - 2 * hi == -w {
+                        *r.e.add(hi as usize + 2) = 0;
+                    }
+                }
+                (r.h1, r.h2) = (r.h2, r.h1);
+
+                // 第 lo 行算完了没有
+                let i = lo;
+                let j = k - lo;
+                if lo <= hi && (j == qlen - 1 || j - i == w) {
+                    let at = i as usize + 1;
+                    let m = unsafe { *r.best.add(at) } as i32 + base;
+                    if j == qlen - 1 {
+                        let h1 = unsafe { *r.h1.add(at) } as i32 + base;
+                        if gscore <= h1 {
+                            max_ie = i;
+                            gscore = h1;
+                        }
+                    }
+                    if m == 0 {
+                        break;
+                    }
+                    let last = if track { i + unsafe { *r.last.add(at) } as i32 - w } else { j };
+                    if last > previous + 2 || (strict && last < j) {
+                        return None;
+                    }
+                    previous = last;
+                    let mj = i + unsafe { *r.at.add(at) } as i32 - w;
+                    if m > max {
+                        max = m;
+                        max_i = i;
+                        max_j = mj;
+                        max_off = higher(max_off, if mj > i { mj - i } else { i - mj });
+                        if max_off >= give_up {
+                            break;
+                        }
+                    } else if costs.zdrop > 0 {
+                        let (di, dj) = (i - max_i, mj - max_j);
+                        let lost = if di > dj { (di - dj) * costs.e_del } else { (dj - di) * costs.e_ins };
+                        if max - m - lost > costs.zdrop {
+                            break;
+                        }
+                    }
+                    if i == tlen - 1 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            Some([max, max_j + 1, max_i + 1, max_ie + 1, gscore, max_off])
+        }
+    };
+}
+
+kernel!(extend_u8 sweep_u8 lowest_u8 u8 32);
+kernel!(extend_u16 sweep_u16 lowest_u16 u16 16);

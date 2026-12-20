@@ -475,7 +475,7 @@ fn mem(args: &[Vec<u8>], pg: &[u8]) -> i32 {
     }
     opt.mat = opts::score_matrix(opt.a, opt.b);
 
-    let Some(mut index) = Index::load(positional[0]) else { return 1 };
+    let Some(mut index) = Index::load(positional[0], opt.n_threads as usize) else { return 1 };
     if ignore_alt {
         for c in index.refseq.contigs.iter_mut() {
             c.is_alt = false;

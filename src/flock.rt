@@ -1,0 +1,263 @@
+//! 32 件局部比对并排做，每件占一个 8 位车道。结果与 `striped::local_u8` 相同。
+//!
+//! 条带布局有一处影响得分：C 把查询分成 16 段一起算，F 先只在段内传，E 从这时的 H 开空位，
+//! 跨段的 F 到后面才补进 H。所以这里带着两份 F：一份到段首就清零，供 E 用；一份不清，供 H 用。
+//! 查询末尾补齐 16 段的那些列得 0 分，也要照算。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+use crate::ksw::{Local, NO_LOCAL};
+use crate::striped::{self, Job, Scoring};
+
+pub const LANES: usize = 32;
+type V = Simd<u8, LANES>;
+
+/// 反复使用的内存
+#[derive(Drop)]
+pub struct Space {
+    /// 各列的查询编码、不匹配时的得分（加过 bias）、段首标记
+    codes: Vec<V>,
+    scores: Vec<V>,
+    inside: Vec<V>,
+    targets: Vec<V>,
+    h: [Vec<V>; 2],
+    e: Vec<V>,
+    /// 各行的最高分
+    tops: Vec<V>,
+    best: Vec<u64>,
+}
+
+impl Space {
+    pub fn new() -> Space {
+        Space {
+            codes: Vec::new(),
+            scores: Vec::new(),
+            inside: Vec::new(),
+            targets: Vec::new(),
+            h: [Vec::new(), Vec::new()],
+            e: Vec::new(),
+            tops: Vec::new(),
+            best: Vec::new(),
+        }
+    }
+}
+
+/// 把 v 的第 lane 个车道改成 x
+#[inline(always)]
+unsafe fn put(v: *mut V, lane: usize, x: u8) {
+    unsafe { *(v as *mut u8).add(lane) = x }
+}
+
+/// 做最多 32 件比对，结果（不含起点）写进 `out`。`min_score` 是记录次优得分的下限。
+/// 要求：查询长 * 最高分 + 最低分的绝对值小于 255；开空位的罚分大于 0；序列都不空；目标里没有 N。
+/// 给了 `end` 的要么到达它，得到 score、te、qe，要么只有 score 可用；没给的，得分低于 `min_score` 时也只有 score
+/// 可用，而且各件的查询要一样长。
+pub fn local(space: &mut Space, s: Scoring<'_>, bias: i32, jobs: &[Job<'_>], min_score: i32, out: &mut [Local]) {
+    let zero = V::splat(0);
+    let (mut columns, mut rows) = (0usize, 0usize);
+    let mut l = 0usize;
+    while l < jobs.len() {
+        let padded = (jobs[l].query.len() + 15) / 16 * 16;
+        if padded > columns { columns = padded; }
+        if jobs[l].target.len() > rows { rows = jobs[l].target.len(); }
+        l += 1;
+    }
+    space.codes.clear();
+    space.codes.resize(columns, V::splat(7));
+    space.scores.clear();
+    space.scores.resize(columns, V::splat(bias as u8));
+    space.inside.clear();
+    space.inside.resize(columns, V::splat(255));
+    space.targets.clear();
+    space.targets.resize(rows, V::splat(6));
+    space.tops.clear();
+    space.tops.resize(rows, zero);
+    space.e.clear();
+    space.e.resize(columns, zero);
+    space.h[0].clear();
+    space.h[0].resize(columns, zero);
+    space.h[1].clear();
+    space.h[1].resize(columns, zero);
+    let (codes, scores, inside) = (space.codes.as_mut_ptr(), space.scores.as_mut_ptr(), space.inside.as_mut_ptr());
+    let (targets, tops, es) = (space.targets.as_mut_ptr(), space.tops.as_mut_ptr(), space.e.as_mut_ptr());
+    let (mut above, mut now) = (space.h[0].as_mut_ptr(), space.h[1].as_mut_ptr());
+
+    // 得分矩阵是匹配、错配、N 三种
+    let (matched, mismatch, unknown) = (s.mat[0] as i32 + bias, s.mat[1] as i32 + bias, s.mat[4] as i32 + bias);
+    let mut alike = true;
+    l = 0;
+    while l < jobs.len() {
+        let (query, target) = (jobs[l].query, jobs[l].target);
+        let segment = (query.len() + 15) / 16;
+        alike = alike && query.len() == jobs[0].query.len();
+        let mut j = 0usize;
+        while j < query.len() {
+            unsafe {
+                let known = query[j] < 4;
+                alike = alike && known;
+                put(codes.add(j), l, if known { query[j] } else { 7 });
+                put(scores.add(j), l, (if known { mismatch } else { unknown }) as u8);
+            }
+            j += 1;
+        }
+        j = 0;
+        while j < columns {
+            unsafe { put(inside.add(j), l, 0); }
+            j += segment;
+        }
+        j = 0;
+        while j < target.len() {
+            unsafe { put(targets.add(j), l, target[j]); }
+            j += 1;
+        }
+        l += 1;
+    }
+
+    // 查询一样长、又没有 N 的，走快一点的写法
+    let length = jobs[0].query.len();
+    let segment = (length + 15) / 16;
+    let gain = V::splat((matched - mismatch) as u8);
+    let miss = V::splat(mismatch as u8);
+    let matched = V::splat(matched as u8);
+    let offset = V::splat(bias as u8);
+    let oe_del = V::splat((s.o_del + s.e_del) as u8);
+    let e_del = V::splat(s.e_del as u8);
+    let oe_ins = V::splat((s.o_ins + s.e_ins) as u8);
+    let e_ins = V::splat(s.e_ins as u8);
+    let mut ends = [255u8; LANES];
+    let mut live = [0u8; LANES];
+    l = 0;
+    while l < jobs.len() {
+        if jobs[l].end < 255 { ends[l] = jobs[l].end as u8; }
+        live[l] = 255;
+        out[l] = NO_LOCAL;
+        l += 1;
+    }
+    let ends = V::from_array(ends);
+    let mut live = V::from_array(live);
+    // 到目前为止的最高分；上一行刚刚创了新高的车道
+    let mut high = zero;
+    let mut rising = zero;
+    let mut columns_of = [0u32; LANES];
+    // 值得找出列的最低分
+    let floor = V::splat((if min_score < 1 { 1 } else if min_score > 255 { 255 } else { min_score }) as u8).simd_min(ends);
+    macro_rules! column {
+        ($j:expr, $score:expr, $diagonal:ident, $near:ident, $far:ident, $top:ident) => {
+            let m = $diagonal.saturating_add($score).saturating_sub(offset);
+            $diagonal = *above.add($j);
+            let e = *es.add($j);
+            let h = m.simd_max(e).simd_max($near);
+            // far 总比某个更靠前的 h 小，不影响行最高分
+            let whole = h.simd_max($far);
+            *now.add($j) = whole;
+            $top = whole.simd_max($top);
+            *es.add($j) = e.saturating_sub(e_del).simd_max(h.saturating_sub(oe_del));
+            let open = h.saturating_sub(oe_ins);
+            $near = $near.saturating_sub(e_ins).simd_max(open);
+            $far = $far.saturating_sub(e_ins).simd_max(open);
+        };
+    }
+    let mut i = 0usize;
+    while i <= rows {
+        let mut top = zero;
+        if i < rows {
+            let t = unsafe { *targets.add(i) };
+            let (mut diagonal, mut near, mut far) = (zero, zero, zero);
+            if alike {
+                // 各件的段首和补齐的列都在同一处，一段一段走
+                let mut start = 0usize;
+                while start < columns {
+                    near = zero;
+                    let stop = start + segment;
+                    let real = if stop < length { stop } else if start < length { length } else { start };
+                    let mut j = start;
+                    while j < real {
+                        unsafe {
+                            let same = (*codes.add(j)).simd_eq(t).select(gain, zero);
+                            column!(j, same.saturating_add(miss), diagonal, near, far, top);
+                        }
+                        j += 1;
+                    }
+                    while j < stop {
+                        unsafe { column!(j, offset, diagonal, near, far, top); }
+                        j += 1;
+                    }
+                    start = stop;
+                }
+            } else {
+                let mut j = 0usize;
+                while j < columns {
+                    unsafe {
+                        near = near & *inside.add(j);
+                        let score = (*codes.add(j)).simd_eq(t).select(matched, *scores.add(j));
+                        column!(j, score, diagonal, near, far, top);
+                    }
+                    j += 1;
+                }
+            }
+            unsafe { *tops.add(i) = top; }
+            top = top & live;
+        }
+        let raised = top.simd_max(high).simd_ne(high).select(V::splat(255), zero);
+        // 上一行是高点，这一行没有更高：趁上一行还在，找出高点的列。并列时取最靠前的
+        let peak = rising & !raised & high.simd_max(floor).simd_eq(high).select(V::splat(255), zero);
+        if peak.simd_ne(zero).any() {
+            let mut wanted = peak;
+            let mut j = 0usize;
+            while j < columns {
+                let hit = unsafe { *above.add(j) }.simd_eq(high).select(wanted, zero);
+                let mut lanes = hit.simd_ne(zero).to_bitmask();
+                if lanes != 0 {
+                    wanted = wanted & !hit;
+                    while lanes != 0 {
+                        columns_of[lanes.trailing_zeros() as usize] = j as u32;
+                        lanes &= lanes - 1;
+                    }
+                    if wanted.simd_eq(zero).all() { break; }
+                }
+                j += 1;
+            }
+        }
+        high = high.simd_max(top);
+        rising = raised;
+        // 够了 end 就不再往下比
+        live = live & high.simd_max(ends).simd_eq(high).select(zero, V::splat(255));
+        (above, now) = (now, above);
+        i += 1;
+        if live.simd_eq(zero).all() && rising.simd_eq(zero).all() {
+            break;
+        }
+    }
+
+    let (high, floor) = (high.to_array(), floor.to_array());
+    l = 0;
+    while l < jobs.len() {
+        let r = &mut out[l];
+        let score = high[l];
+        r.score = score as i32;
+        if score == 0 || (score < floor[l]) {
+            l += 1;
+            continue;
+        }
+        r.qe = columns_of[l] as i32;
+        let column = unsafe { (tops as *const u8).add(l) };
+        let mut i = 0usize;
+        while unsafe { *column.add(i * LANES) } != score { i += 1; }
+        r.te = i as i32;
+        if min_score <= 255 {
+            space.best.clear();
+            i = 0;
+            while i < jobs[l].target.len() {
+                let top = unsafe { *column.add(i * LANES) } as i32;
+                if top >= min_score {
+                    striped::record(&mut space.best, top, i);
+                }
+                i += 1;
+            }
+            striped::runner_up(&space.best, s.top, r);
+        }
+        l += 1;
+    }
+}

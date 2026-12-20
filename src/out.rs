@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 struct Sink {
     file: Option<File>,
@@ -17,6 +17,8 @@ static SINK: Mutex<Sink> = Mutex::new(Sink { file: None, buf: Vec::new() });
 static VERBOSE: AtomicI32 = AtomicI32::new(3);
 
 const FLUSH_AT: usize = 1 << 20;
+/// 这么大的一段直接写出，不再拷进缓冲区
+const DIRECT: usize = 1 << 14;
 
 pub fn verbose() -> i32 {
     VERBOSE.load(Ordering::Relaxed)
@@ -34,15 +36,18 @@ pub fn debugging() -> bool {
 
 impl Sink {
     fn flush(&mut self) {
-        if self.buf.is_empty() {
+        let buf = std::mem::take(&mut self.buf);
+        self.put(&buf);
+        self.buf = buf;
+        self.buf.clear();
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
             return;
         }
-        if self.file.is_none() {
-            self.file = Some(unsafe { File::from_raw_fd(1) });
-        }
-        let result = self.file.as_mut().unwrap().write_all(&self.buf);
-        self.buf.clear();
-        if let Err(e) = result {
+        let file = self.file.get_or_insert_with(|| unsafe { File::from_raw_fd(1) });
+        if let Err(e) = file.write_all(bytes) {
             eprintln!("[fputs] {e}");
             std::process::exit(1);
         }
@@ -51,6 +56,11 @@ impl Sink {
 
 pub fn write(bytes: &[u8]) {
     let mut sink = SINK.lock().unwrap();
+    if bytes.len() >= DIRECT {
+        sink.flush();
+        sink.put(bytes);
+        return;
+    }
     sink.buf.extend_from_slice(bytes);
     if sink.buf.len() >= FLUSH_AT {
         sink.flush();
@@ -74,8 +84,18 @@ pub fn redirect(path: &[u8]) {
     }
 }
 
-/// 对应 C 的 err_fatal：报错，写完缓冲区，以 1 退出
+/// 另一个线程是否正在写出上一批
+static WRITING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_writing(on: bool) {
+    WRITING.store(on, Ordering::Release);
+}
+
+/// 对应 C 的 err_fatal：报错，写完缓冲区，以 1 退出。前面各批的输出不能丢，要等它们写完
 pub fn fatal(message: &str) -> ! {
+    while WRITING.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
     eprintln!("{message}");
     finish();
     std::process::exit(1);

@@ -1,0 +1,106 @@
+//! 从 2-bit 压缩序列里取碱基，一次一个字节（4 个碱基）。
+//!
+//! 坐标是双链的：[0, l_pac) 是正链，[l_pac, 2*l_pac) 是反向互补链。
+//! 普通 Rattle（.rt），--unproved 构建里没有检查，范围由调用者保证。
+
+/// 每个字节的 4 个碱基，依次放在 u32 的低字节到高字节
+static ALONG: [u32; 256] = table(false);
+/// 反过来并取互补
+static AGAINST: [u32; 256] = table(true);
+
+const fn table(reverse: bool) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        let mut k = 0usize;
+        while k < 4 {
+            let c = if reverse { 3 - (x >> (2 * k) & 3) } else { x >> (6 - 2 * k) & 3 };
+            t[x] |= (c as u32) << (8 * k);
+            k += 1;
+        }
+        x += 1;
+    }
+    t
+}
+
+/// 双链坐标 p 处的碱基
+#[inline(always)]
+fn base(pac: *const u8, l_pac: u64, p: u64) -> u8 {
+    unsafe {
+        if p < l_pac {
+            *pac.add((p >> 2) as usize) >> ((!p & 3) << 1) & 3
+        } else {
+            let r = 2 * l_pac - 1 - p;
+            3 - (*pac.add((r >> 2) as usize) >> ((!r & 3) << 1) & 3)
+        }
+    }
+}
+
+/// p 起的 4 个碱基；p 要在字节边界上（见 `aligned`）
+#[inline(always)]
+fn four(pac: *const u8, l_pac: u64, p: u64) -> u32 {
+    unsafe {
+        if p < l_pac {
+            *ALONG.as_ptr().add(*pac.add((p >> 2) as usize) as usize)
+        } else {
+            *AGAINST.as_ptr().add(*pac.add(((2 * l_pac - 1 - p) >> 2) as usize) as usize)
+        }
+    }
+}
+
+#[inline(always)]
+fn aligned(l_pac: u64, p: u64) -> bool {
+    if p < l_pac { p & 3 == 0 } else { (2 * l_pac - 1 - p) & 3 == 3 }
+}
+
+/// 取 [beg, beg+n)，追加到 `out`。不能跨正反链的分界
+pub fn unpack(pac: &[u8], l_pac: u64, beg: u64, n: usize, out: &mut Vec<u8>) {
+    let start = out.len();
+    out.reserve(n);
+    let pac = pac.as_ptr();
+    unsafe {
+        let to = out.as_mut_ptr().add(start);
+        let mut i = 0usize;
+        while i < n && !aligned(l_pac, beg + i as u64) {
+            *to.add(i) = base(pac, l_pac, beg + i as u64);
+            i += 1;
+        }
+        while i + 4 <= n {
+            (to.add(i) as *mut u32).write_unaligned(four(pac, l_pac, beg + i as u64));
+            i += 4;
+        }
+        while i < n {
+            *to.add(i) = base(pac, l_pac, beg + i as u64);
+            i += 1;
+        }
+        out.set_len(start + n);
+    }
+}
+
+/// 双链上从 pos 起与 q 的 from 之后有多少个碱基相同
+#[inline(always)]
+pub fn common(pac: &[u8], l_pac: u64, pos: u64, q: &[u8], from: usize) -> usize {
+    let pac = pac.as_ptr();
+    let query = unsafe { q.as_ptr().add(from) };
+    let left = 2 * l_pac - pos;
+    let rest = q.len() - from;
+    let n = if left < rest as u64 { left as usize } else { rest };
+    let mut i = 0usize;
+    while i < n {
+        let p = pos + i as u64;
+        // 整个字节都在同一条链上才能一次比 4 个
+        if i + 4 <= n && aligned(l_pac, p) && (p >= l_pac || p + 4 <= l_pac) {
+            let x = four(pac, l_pac, p) ^ unsafe { (query.add(i) as *const u32).read_unaligned() };
+            if x != 0 {
+                return i + (x.trailing_zeros() >> 3) as usize;
+            }
+            i += 4;
+        } else {
+            if base(pac, l_pac, p) != unsafe { *query.add(i) } {
+                return i;
+            }
+            i += 1;
+        }
+    }
+    n
+}

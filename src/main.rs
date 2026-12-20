@@ -16,19 +16,23 @@
 //!   popen     libc 的 popen                      hugepage  用大页放索引
 //!
 //! 计算内核是没有运行时检查的 .rt 文件，布局和算法都与 C 不同，结果相同：
-//!   rank      BWT 计数和后缀数组查询，由 `fmindex` 调用
-//!   wide      ksw_extend2    banded  ksw_global2    striped  ksw_align2，由 `ksw` 调用
-//! 照搬 C 的写法留在 `ksw`（*_scalar）、`ksw_plain` 和 `fmindex_plain` 里，
+//!   rank      BWT 计数和后缀数组查询    mems  种子搜索，由 `fmindex` 和 `seed` 调用
+//!   slim、wide  ksw_extend2    banded  ksw_global2    striped  ksw_align2，由 `ksw` 调用
+//!   bases     2-bit 参考序列的解压和比较
+//! 照搬 C 的写法留在 `ksw`（*_scalar）、`ksw_plain`、`seed` 和 `fmindex_plain` 里，
 //! `kernel_test`（scripts/test_kernels.sh）用随机输入逐项对拍。
 
 mod banded;
+mod bases;
 mod btree;
 mod chain;
 mod cigar;
 mod cli;
 mod cnum;
+mod diag;
 mod driver;
 mod extend;
+mod flock;
 mod fmindex;
 mod hugepage;
 mod index;
@@ -36,6 +40,7 @@ mod inflate;
 mod ksort;
 mod ksw;
 mod mathx;
+mod mems;
 mod opts;
 mod out;
 mod pair;
@@ -48,6 +53,7 @@ mod sched;
 mod scratch;
 mod seed;
 mod seqio;
+mod slim;
 mod striped;
 mod wide;
 

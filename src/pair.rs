@@ -1,7 +1,7 @@
 //! 双端：bwamem_pair.c 的插入片段估计、mate rescue、配对与输出。
 
 use crate::ksort;
-use crate::ksw::{self, Local};
+use crate::ksw::{self, KswBuf, Local};
 use crate::mathx::{c_int, erfc, hash_64, log};
 use crate::opts::{self, MemOpt};
 use crate::out;
@@ -184,64 +184,122 @@ fn settled(l_pac: i64, pes: &[InsertSize; 4], a: &Region, ma: &[Region]) -> [boo
     skip
 }
 
-/// 对 `from` 里的每个区域做 mem_matesw：推断另一端 `ms` 应在哪里，用局部比对去找，结果并入 `ma`。
+/// 预先算好的一次比对：外层 None 表示没有预先算，内层 None 表示不用找
+type Ready = Option<Option<(Window, Local)>>;
+
+/// 一条 read 的各个区域要去找另一端的窗口
+#[derive(Default)]
+pub struct Plan {
+    from: Vec<Region>,
+    /// ready[i][r]：第 i 个区域、方向 r
+    ready: Vec<[Ready; 4]>,
+}
+
+/// 一组 read 对的 mate rescue。
 ///
-/// 每找到一个都可能让后面的不必再找，所以本来要一个个做。这里先假定都要找，
-/// 一次比对完所有窗口（成对计算更快），再按原来的次序取用；用不上的结果就丢掉。
+/// mem_matesw 逐个窗口地找，每找到一个都可能让后面的不必再找。这里先假定都要找，
+/// 把一组里所有窗口一次比完（成批计算更快），再由 `finish_pair` 按原来的次序取用；用不上的结果就丢掉。
+pub struct Rescues {
+    pub plans: Vec<[Plan; 2]>,
+    /// 窗口的参考序列和要找的查询
+    pool: Vec<u8>,
+    /// 每次比对：结果放在哪里（对、端、区域、方向），窗口，查询和目标在 `pool` 里的位置
+    tasks: Vec<([usize; 4], Window, (usize, usize), (usize, usize))>,
+    out: Vec<Local>,
+}
+
+impl Rescues {
+    pub fn new() -> Rescues {
+        Rescues { plans: Vec::new(), pool: Vec::new(), tasks: Vec::new(), out: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.plans.clear();
+        self.pool.clear();
+        self.tasks.clear();
+    }
+
+    /// 加入一对
+    pub fn add(
+        &mut self,
+        t: &Target,
+        pes: &[InsertSize; 4],
+        s: [&Read; 2],
+        a: [&[Region]; 2],
+        rseq: &mut Vec<u8>,
+    ) {
+        let (opt, refseq) = (t.opt, t.refseq);
+        let mut plans = [Plan::default(), Plan::default()];
+        if !opt.has(opts::F_NO_RESCUE) {
+            for i in 0..2 {
+                let least = a[i].first().map_or(0, |best| best.score - opt.pen_unpaired);
+                let n = opt.max_matesw.max(0) as usize;
+                plans[i].from.extend(a[i].iter().filter(|p| p.score >= least).take(n));
+                let (ms, ma) = (&s[1 - i].seq[..], a[1 - i]);
+                let mut queries: [Option<(usize, usize)>; 2] = [None, None];
+                for (k, p) in plans[i].from.iter().enumerate() {
+                    let skip = settled(refseq.l_pac, pes, p, ma);
+                    let mut row = [None, None, None, None];
+                    for r in 0..4 {
+                        if skip[r] {
+                            continue;
+                        }
+                        let Some(w) = window(opt, refseq, &pes[r], r, p, ms.len() as i64, rseq) else {
+                            row[r] = Some(None);
+                            continue;
+                        };
+                        let pool = &mut self.pool;
+                        let query = *queries[w.is_rev as usize].get_or_insert_with(|| {
+                            let from = pool.len();
+                            if w.is_rev {
+                                pool.extend(complement_back(ms));
+                            } else {
+                                pool.extend_from_slice(ms);
+                            }
+                            (from, pool.len())
+                        });
+                        let from = pool.len();
+                        pool.extend_from_slice(rseq);
+                        self.tasks.push(([self.plans.len(), i, k, r], w, query, (from, pool.len())));
+                    }
+                    plans[i].ready.push(row);
+                }
+            }
+        }
+        self.plans.push(plans);
+    }
+
+    /// 做完所有比对
+    pub fn run(&mut self, opt: &MemOpt, ksw: &mut KswBuf) {
+        let pool = &self.pool;
+        let pairs: Vec<(&[u8], &[u8])> = self.tasks.iter().map(|t| (&pool[t.2.0..t.2.1], &pool[t.3.0..t.3.1])).collect();
+        ksw::align_many(ksw, opt, &pairs, least_sub(opt), &mut self.out);
+        for (([pair, i, k, r], w, _, _), aln) in self.tasks.drain(..).zip(&self.out) {
+            self.plans[pair][i].ready[k][r] = Some(Some((w, *aln)));
+        }
+    }
+}
+
+fn least_sub(opt: &MemOpt) -> i32 {
+    (opt.min_seed_len * opt.a) & 0xffff
+}
+
+/// 对计划里的每个区域做 mem_matesw：推断另一端 `ms` 应在哪里，用局部比对去找，结果并入 `ma`。
 fn rescue(
     opt: &MemOpt,
     refseq: &RefSeq,
     pes: &[InsertSize; 4],
-    from: &[Region],
+    plan: &mut Plan,
     ms: &[u8],
     ma: &mut Vec<Region>,
     buf: &mut AlignBuf,
 ) {
     let l_pac = refseq.l_pac;
     let l_ms = ms.len() as i32;
-    let narrow = l_ms * opt.a < 250;
-    let min_sub = (opt.min_seed_len * opt.a) & 0xffff;
-    let mut reversed: Vec<u8> = Vec::new();
-    // ready[i][r]：第 i 个区域、方向 r 的窗口和比对结果；外层 None 表示没有预先算
-    let mut ready: Vec<[Option<Option<(Window, Local)>>; 4]> = Vec::new();
-    let mut pool: Vec<u8> = Vec::new();
-    let mut tasks: Vec<(usize, usize, Window, usize)> = Vec::new();
-    for (i, a) in from.iter().enumerate() {
-        let skip = settled(l_pac, pes, a, ma);
-        let mut row = [None, None, None, None];
-        for r in 0..4 {
-            if skip[r] {
-                continue;
-            }
-            match window(opt, refseq, &pes[r], r, a, l_ms as i64, &mut buf.rseq) {
-                Some(w) => {
-                    tasks.push((i, r, w, pool.len()));
-                    pool.extend_from_slice(&buf.rseq);
-                }
-                None => row[r] = Some(None),
-            }
-        }
-        ready.push(row);
-    }
-    let mut out = Vec::new();
-    for is_rev in [false, true] {
-        let now: Vec<&(usize, usize, Window, usize)> = tasks.iter().filter(|t| t.2.is_rev == is_rev).collect();
-        if now.is_empty() {
-            continue;
-        }
-        if is_rev {
-            reversed = reverse_complement(ms);
-        }
-        let targets: Vec<&[u8]> = now.iter().map(|t| &pool[t.3..t.3 + (t.2.re - t.2.rb) as usize]).collect();
-        let query = if is_rev { &reversed[..] } else { ms };
-        ksw::align_many(&mut buf.ksw, opt, query, &targets, narrow, Some(min_sub), &mut out);
-        for (t, aln) in now.iter().zip(&out) {
-            let w = Window { rb: t.2.rb, re: t.2.re, is_rev };
-            ready[t.0][t.1] = Some(Some((w, *aln)));
-        }
-    }
-
-    for (a, row) in from.iter().zip(ready.iter_mut()) {
+    // 每做过一个方向就要去重一次。列表已经干净时不必从头来；None 表示还没有查过
+    let mut clean = None;
+    let mut order = Vec::new();
+    for (a, row) in plan.from.iter().zip(plan.ready.iter_mut()) {
         let skip = settled(l_pac, pes, a, ma);
         let mut found = 0;
         for r in 0..4 {
@@ -252,11 +310,10 @@ fn rescue(
                 Some(result) => result,
                 // 去重把原来挡住它的比对合并掉了，现在补算
                 None => window(opt, refseq, &pes[r], r, a, l_ms as i64, &mut buf.rseq).map(|w| {
-                    if w.is_rev {
-                        reversed = reverse_complement(ms);
-                    }
+                    let reversed: Vec<u8> = if w.is_rev { complement_back(ms).collect() } else { Vec::new() };
                     let query = if w.is_rev { &reversed[..] } else { ms };
-                    ksw::align_many(&mut buf.ksw, opt, query, &[&buf.rseq], narrow, Some(min_sub), &mut out);
+                    let mut out = Vec::new();
+                    ksw::align_many(&mut buf.ksw, opt, &[(query, &buf.rseq)], least_sub(opt), &mut out);
                     (w, out[0])
                 }),
             };
@@ -277,20 +334,29 @@ fn rescue(
                     b.csub = aln.score2;
                     b.secondary = -1;
                     b.seedcov = ((b.re - b.rb).min((b.qe - b.qb) as i64) >> 1) as i32;
-                    let at = ma.iter().position(|p| p.score < b.score).unwrap_or(ma.len());
-                    ma.insert(at, b);
+                    let is_clean = clean.unwrap_or_else(|| region::is_clean(opt, ma, &mut order));
+                    clean = Some(is_clean && region::insert_clean(opt, ma, &b));
+                    if clean == Some(false) {
+                        let at = ma.iter().position(|p| p.score < b.score).unwrap_or(ma.len());
+                        ma.insert(at, b);
+                    }
                 }
                 found += 1;
             }
             if found > 0 {
-                region::dedup(opt, None, ma);
+                let is_clean = clean.unwrap_or_else(|| region::is_clean(opt, ma, &mut order));
+                if !is_clean {
+                    region::dedup(opt, None, ma);
+                }
+                clean = if is_clean { Some(true) } else { None };
             }
         }
     }
 }
 
-fn reverse_complement(seq: &[u8]) -> Vec<u8> {
-    seq.iter().rev().map(|&c| if c < 4 { 3 - c } else { 4 }).collect()
+/// 反向互补
+fn complement_back(seq: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    seq.iter().rev().map(|&c| if c < 4 { 3 - c } else { 4 })
 }
 
 /// 找到的最佳配对
@@ -388,7 +454,7 @@ fn raw_mapq(diff: i32, a: i32) -> i32 {
     c_int(6.02 * diff as f64 / a as f64 + 0.499)
 }
 
-/// mem_sam_pe：处理一对 read，写出两端的 SAM
+/// mem_sam_pe：处理一对 read，写出两端的 SAM。`plan` 是 `Rescues` 为这一对算好的
 pub fn finish_pair(
     t: &Target,
     pes: &[InsertSize; 4],
@@ -396,22 +462,12 @@ pub fn finish_pair(
     s: [&Read; 2],
     mut a: [&mut Vec<Region>; 2],
     sam: [&mut Vec<u8>; 2],
+    plan: &mut [Plan; 2],
     buf: &mut AlignBuf,
 ) {
     let (opt, refseq) = (t.opt, t.refseq);
-    if !opt.has(opts::F_NO_RESCUE) {
-        let mut good: [Vec<Region>; 2] = [Vec::new(), Vec::new()];
-        for i in 0..2 {
-            for p in a[i].iter() {
-                if p.score >= a[i][0].score - opt.pen_unpaired {
-                    good[i].push(*p);
-                }
-            }
-        }
-        for i in 0..2 {
-            let n = good[i].len().min(opt.max_matesw.max(0) as usize);
-            rescue(opt, refseq, pes, &good[i][..n], &s[1 - i].seq, &mut *a[1 - i], buf);
-        }
+    for i in 0..2 {
+        rescue(opt, refseq, pes, &mut plan[i], &s[1 - i].seq, &mut *a[1 - i], buf);
     }
     let mut n_pri = [0; 2];
     for i in 0..2 {

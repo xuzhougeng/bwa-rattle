@@ -16,6 +16,8 @@ scripts/build_rattle.sh      # Rattle 实现 → build/bwa-rattle/bwa（--dev：
 scripts/test_kernels.sh      # 随机对拍：优化过的计算内核与照搬 C 的实现
 scripts/compare.sh build/bwa-rattle/bwa     # 逐字节比较；-q 只跑最小语料
 scripts/bench.sh build/ref-bwa/bwa build/bwa-rattle/bwa
+scripts/build_ref_bwa_mem2.sh -i    # 可选：计时对照用的 bwa-mem2 和它的索引，用法见 bench.sh 开头
+scripts/build_ref_bwa_mem3.sh       # 可选：计时对照用的 bwa-mem3，共用 bwa-mem2 的索引
 scripts/selftest.sh          # 验收设施自身的检查
 ```
 

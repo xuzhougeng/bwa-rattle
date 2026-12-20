@@ -8,6 +8,8 @@
 //!
 //! 普通 Rattle（.rt），--unproved 构建里没有检查；`as` 只能用在值不变的转换上。下标由 BWT 的性质保证在范围内。
 
+use std::mem::MaybeUninit;
+
 #[derive(Clone, Copy, Drop)]
 pub struct Block {
     pub ge: [u32; 4],
@@ -39,18 +41,18 @@ fn squeeze(x: u64) -> u64 {
 }
 
 impl Rank {
-    /// 追加 .bwt 里的块（每块 8 个字：4 个累计数，128 个碱基）。`count` 是到目前为止的 ≥1、≥2、≥3 的个数。
-    pub fn append(&mut self, words: &[u64], count: &mut [u64; 4]) {
+    /// 转换 .bwt 里的若干块（每块 8 个字：各碱基的累计数，128 个碱基），每块变成 `to` 里的两个。
+    /// `first` 是第一块的序号；`high` 要事先填好。各段互不相干，可以分头做
+    pub fn convert(&self, words: &[u64], first: usize, to: &mut [MaybeUninit<Block>]) {
         let mut at = 0;
-        while at + 8 <= words.len() {
+        while at * 8 < words.len() {
+            let w = &words[at * 8..at * 8 + 8];
+            let mut count = [0, w[1] + w[2] + w[3], w[2] + w[3], w[3]];
             let mut half = 0;
             while half < 2 {
-                if self.blocks.len() & ((1usize << (self.region - 6)) - 1) == 0 {
-                    self.high.push([0, count[1], count[2], count[3]]);
-                }
-                let from = self.high[self.high.len() - 1];
-                let x = words[at + 4 + half * 2].rotate_left(32);
-                let y = words[at + 5 + half * 2].rotate_left(32);
+                let from = &self.high[((first + at) * 2 + half) >> (self.region - 6)];
+                let x = w[4 + half * 2].rotate_left(32);
+                let y = w[5 + half * 2].rotate_left(32);
                 let hi = squeeze(x >> 1) << 32 | squeeze(y >> 1);
                 let lo = squeeze(x) << 32 | squeeze(y);
                 let mut ge = [0u32; 4];
@@ -59,13 +61,13 @@ impl Rank {
                     ge[c] = (count[c] - from[c]) as u32;
                     c += 1;
                 }
-                self.blocks.push(Block { ge, hi, lo });
+                to[at * 2 + half].write(Block { ge, hi, lo });
                 count[1] += (hi | lo).count_ones() as u64;
                 count[2] += hi.count_ones() as u64;
                 count[3] += (hi & lo).count_ones() as u64;
                 half += 1;
             }
-            at += 8;
+            at += 1;
         }
     }
 
@@ -113,9 +115,43 @@ impl Rank {
         }
     }
 
+    /// 四种碱基各自的 `extend`
+    #[inline(always)]
+    pub fn extend_all(&self, x: [u64; 3]) -> [[u64; 3]; 4] {
+        let [start, other, size] = x;
+        let last = start - 1 + size;
+        let tk = self.at_least(start - 1);
+        let tl = self.at_least(last);
+        let crosses = (start <= self.primary) & (last >= self.primary);
+        let mut all = [[0u64; 3]; 4];
+        let mut c = 0;
+        while c < 4 {
+            let (k0, k1, l0, l1) = (tk[c], tk[c + 1], tl[c], tl[c + 1]);
+            all[c] = [self.l2[c] + 1 + (k0 - k1), other + crosses as u64 + (l1 - k1), (l0 - l1) - (k0 - k1)];
+            c += 1;
+        }
+        all
+    }
+
+    /// `extend` 要读的两块的地址，x 的含义同 `extend`
+    #[inline(always)]
+    pub fn needs(&self, start: u64, size: u64) -> (*const u8, *const u8) {
+        let (k, l) = (start - 1, start - 1 + size);
+        let (k, l) = (k - (k >= self.primary) as u64, l - (l >= self.primary) as u64);
+        let blocks = self.blocks.as_ptr();
+        unsafe { (blocks.add((k >> 6) as usize) as *const u8, blocks.add((l >> 6) as usize) as *const u8) }
+    }
+
+    /// `back` 要读的块的地址
+    #[inline(always)]
+    pub fn needs_back(&self, k: u64) -> *const u8 {
+        let x = k - (k > self.primary) as u64;
+        unsafe { self.blocks.as_ptr().add((x >> 6) as usize) as *const u8 }
+    }
+
     /// bwt_invPsi：后缀数组里第 k 行的后缀往前一个碱基所在的行
     #[inline(always)]
-    fn back(&self, k: u64) -> u64 {
+    pub fn back(&self, k: u64) -> u64 {
         let x = k - (k > self.primary) as u64;
         unsafe {
             let b = &*self.blocks.as_ptr().add((x >> 6) as usize);
@@ -138,9 +174,21 @@ impl Rank {
         }
     }
 
+    /// bwt_sa：后缀数组第 k 行的值
+    #[inline(always)]
+    pub fn position(&self, k: u64, sa: &[u64], sa_shift: u32) -> u64 {
+        let mask = (1u64 << sa_shift) - 1;
+        let (mut k, mut steps) = (k, 0u64);
+        while k & mask != 0 {
+            k = self.back(k);
+            steps += 1;
+        }
+        unsafe { steps.wrapping_add(*sa.as_ptr().add((k >> sa_shift) as usize)) }
+    }
+
     /// bwt_sa：把 `rows` 里的每个行号换成后缀数组的值。
     ///
-    /// 每一步都要等一次内存，所以同时推进多个查询，让这些等待重叠。
+    /// 每一步都要等一次内存，所以同时推进多个查询，让这些等待重叠。最高位为 1 的已经是坐标，只去掉这一位。
     pub fn locate(&self, rows: &mut [u64], sa: &[u64], sa_shift: u32) {
         const LANES: usize = 16;
         let mask = (1u64 << sa_shift) - 1;
@@ -149,6 +197,10 @@ impl Rank {
         let mut steps = [0u64; LANES];
         let (mut active, mut next) = (0usize, 0usize);
         while active < LANES && next < rows.len() {
+            if self.done(rows, next) {
+                next += 1;
+                continue;
+            }
             at[active] = rows[next];
             id[active] = next;
             active += 1;
@@ -165,6 +217,9 @@ impl Rank {
                     continue;
                 }
                 unsafe { *rows.as_mut_ptr().add(id[i]) = steps[i].wrapping_add(*sa.as_ptr().add((k >> sa_shift) as usize)) };
+                while next < rows.len() && self.done(rows, next) {
+                    next += 1;
+                }
                 if next < rows.len() {
                     at[i] = rows[next];
                     id[i] = next;
@@ -178,5 +233,12 @@ impl Rank {
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    fn done(&self, rows: &mut [u64], i: usize) -> bool {
+        let row = rows[i];
+        rows[i] = row & (u64::MAX >> 1);
+        row >> 63 != 0
     }
 }

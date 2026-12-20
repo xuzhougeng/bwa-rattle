@@ -3,12 +3,19 @@
 //! 这是另一个程序的入口，不影响 `bwa`。构建并运行：scripts/test_kernels.sh [轮数] [种子]
 
 mod banded;
+mod bases;
+mod diag;
+mod flock;
 mod fmindex_plain;
 mod ksw;
 mod ksw_plain;
+mod ksort;
 mod mathx;
+mod mems;
 mod opts;
 mod rank;
+mod seed;
+mod slim;
 mod striped;
 mod wide;
 
@@ -16,7 +23,9 @@ use fmindex_plain::Plain;
 use ksw::{Extension, KswBuf, Local};
 use ksw_plain::PlainBuf;
 use opts::MemOpt;
+use mems::{Finder, Intv, Kmers, LOCATED};
 use rank::Rank;
+use seed::SeedBuf;
 
 /// splitmix64
 pub struct Rng(u64);
@@ -127,7 +136,7 @@ fn fail(what: &str, round: usize, detail: String) -> ! {
 fn test_extend(rng: &mut Rng, rounds: usize) {
     let mut buf = KswBuf::new();
     let mut fresh = KswBuf::new();
-    let (mut diagonal, mut wide, mut wide32) = (0, 0, 0);
+    let (mut diagonal, mut slim, mut diag, mut wide, mut wide32) = (0, 0, 0, 0, 0);
     for round in 0..rounds {
         let (name, opt) = options(rng);
         if opt.e_del == 0 && opt.e_ins == 0 && rng.below(8) != 0 {
@@ -142,6 +151,7 @@ fn test_extend(rng: &mut Rng, rounds: usize) {
             1 => rng.range(20000, 40000),
             _ => rng.range(10, 200),
         };
+        let give_up = rng.pick(&[1, 10, 75, i32::MAX, i32::MAX]);
         let want = fields(&ksw::extend_scalar(&mut fresh, &opt, &query, &target, w, bonus, h0));
         let describe = |got: [i32; 6]| {
             format!(
@@ -155,6 +165,27 @@ fn test_extend(rng: &mut Rng, rounds: usize) {
                 fail("extend_diagonal", round, describe(fields(&x)));
             }
         }
+        if let Some(x) = ksw::extend_slim(&mut buf, &opt, &query, &target, w, bonus, h0) {
+            slim += 1;
+            if fields(&x) != want {
+                fail("extend_slim", round, describe(fields(&x)));
+            }
+        }
+        if let Some(x) = ksw::extend_diag(&mut buf, &opt, &query, &target, w, bonus, h0, give_up) {
+            diag += 1;
+            let (mut want, mut got) = (want, fields(&x));
+            for x in [&mut want, &mut got] {
+                if x[4] <= 0 || x[4] <= x[0] - bonus {
+                    (x[3], x[4]) = (0, 0);
+                }
+                if x[5] >= give_up {
+                    *x = [0; 6];
+                }
+            }
+            if got != want {
+                fail("extend_diag", round, describe(got));
+            }
+        }
         if let Some(x) = ksw::extend_wide(&mut buf, &opt, &query, &target, w, bonus, h0) {
             wide += 1;
             wide32 += (h0 + query.len() as i32 * opt.a > 30000) as usize;
@@ -163,7 +194,7 @@ fn test_extend(rng: &mut Rng, rounds: usize) {
             }
         }
     }
-    println!("extend: {rounds} rounds, {diagonal} by the diagonal, {wide} by vectors ({wide32} of 32 bits)");
+    println!("extend: {rounds} rounds, {diagonal} by the diagonal, {slim} near it, {diag} by antidiagonals, {wide} by vectors ({wide32} of 32 bits)");
 }
 
 fn test_global(rng: &mut Rng, rounds: usize) {
@@ -213,7 +244,7 @@ fn test_align(rng: &mut Rng, rounds: usize) {
         let (query, _) = sequences(rng, max_len);
         // 目标：查询的几份突变拷贝，夹在随机序列里
         let mut targets: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..rng.below(6) {
+        for _ in 0..rng.pick(&[1, 3, 6, 12, 40]) {
             let mut t: Vec<u8> = (0..rng.below(300)).map(|_| rng.below(4) as u8).collect();
             for _ in 0..rng.below(3) {
                 let rate = rng.pick(&[0, 10, 50, 200]);
@@ -231,20 +262,34 @@ fn test_align(rng: &mut Rng, rounds: usize) {
             }
             targets.push(t);
         }
-        let narrow = query.len() as i32 * opt.a < 250;
-        let min_sub = match rng.below(4) {
-            0 => None,
-            1 => Some(0),
-            _ => Some(rng.range(1, 40) * opt.a),
-        };
-        let slices: Vec<&[u8]> = targets.iter().map(|t| &t[..]).collect();
-        ksw::align_many(&mut buf, &opt, &query, &slices, narrow, min_sub, &mut out);
-        for (t, got) in slices.iter().zip(&out) {
+        let min_sub = if rng.below(4) == 0 { 0 } else { rng.range(1, 40) * opt.a };
+        // 查询各不相同，有时长度也不同
+        let queries: Vec<Vec<u8>> = targets
+            .iter()
+            .map(|_| {
+                let mut q = query.clone();
+                for _ in 0..rng.below(4) {
+                    let at = rng.below(q.len());
+                    q[at] = rng.below(5) as u8;
+                }
+                if rng.below(6) == 0 {
+                    q.truncate(1 + rng.below(query.len()));
+                }
+                q
+            })
+            .collect();
+        let jobs: Vec<(&[u8], &[u8])> = queries.iter().zip(&targets).map(|(q, t)| (&q[..], &t[..])).collect();
+        ksw::align_many(&mut buf, &opt, &jobs, min_sub, &mut out);
+        for (&(query, t), got) in jobs.iter().zip(&out) {
+            let narrow = query.len() as i32 * opt.a < 250;
             pairs += 1;
             bytes += narrow as usize;
-            let want = locals(&ksw_plain::align(&mut plain, &opt, &query, t, narrow, min_sub));
+            let want = locals(&ksw_plain::align(&mut plain, &opt, query, t, narrow, Some(min_sub)));
             let mut got = locals(got);
-            if round % 2 == 0 && ksw::local_score(&mut buf, &opt, &query, t) != ksw_plain::align(&mut plain, &opt, &query, t, false, None).score {
+            if want[0] < min_sub && got[0] == want[0] {
+                got = want; // 低于下限时只有得分可用
+            }
+            if round % 2 == 0 && ksw::local_score(&mut buf, &opt, query, t) != ksw_plain::align(&mut plain, &opt, query, t, false, None).score {
                 got = [-9; 7];
             }
             if got != want {
@@ -263,7 +308,8 @@ fn test_align(rng: &mut Rng, rounds: usize) {
 }
 
 /// 给随机序列及其反向互补建索引，格式同 `bwa index` 写出的
-fn index(rng: &mut Rng) -> Plain {
+/// 返回索引和正链的 2-bit 序列、长度
+fn index(rng: &mut Rng) -> (Plain, Vec<u8>, usize) {
     let n = 1 + rng.below(1500);
     let alphabet = 1 + rng.below(4);
     let mut text: Vec<u8> = (0..n).map(|_| rng.below(alphabet) as u8).collect();
@@ -273,6 +319,11 @@ fn index(rng: &mut Rng) -> Plain {
         for i in unit..n {
             text[i] = text[i - unit];
         }
+    }
+    let l_pac = n;
+    let mut pac = vec![0u8; n / 4 + 1];
+    for i in 0..n {
+        pac[i / 4] |= text[i] << ((3 - i % 4) * 2);
     }
     for i in (0..n).rev() {
         text.push(3 - text[i]);
@@ -300,19 +351,100 @@ fn index(rng: &mut Rng) -> Plain {
         let word = &mut blocks[i / 128 * 8 + 4 + i % 128 / 32];
         *word |= (c << ((31 - i % 32) * 2)).rotate_left(32);
     }
+    if n % 128 == 0 {
+        blocks[n / 128 * 8..n / 128 * 8 + 4].copy_from_slice(&count);
+    }
     let sa_shift = rng.below(6) as u32;
     let mut sa: Vec<u64> = rows.iter().step_by(1 << sa_shift).map(|&at| at as u64).collect();
     sa[0] = u64::MAX;
-    Plain { primary, l2, seq_len: n as u64, blocks, sa_shift, sa }
+    (Plain { primary, l2, seq_len: n as u64, blocks, sa_shift, sa }, pac, l_pac)
+}
+
+fn compare_seeds(opt: &MemOpt, fm: &Finder, plain: &Plain, reads: &[Vec<u8>], round: usize) -> usize {
+    let sorted = |mem: &[Intv]| {
+        let mut all: Vec<[u64; 3]> = mem
+            .iter()
+            .map(|p| [p.info, p.x[2], if p.x[1] == LOCATED { p.x[0] } else { plain.sa(p.x[0]) }])
+            .collect();
+        all.sort();
+        all
+    };
+    let mut buf = SeedBuf::new();
+    let slices: Vec<&[u8]> = reads.iter().map(|r| &r[..]).collect();
+    let mut out: Vec<Vec<Intv>> = vec![Vec::new(); reads.len()];
+    if !seed::collect_fast(opt, fm, &slices, &mut out) {
+        return 0;
+    }
+    let mut seen = 0;
+    for (seq, out) in reads.iter().zip(&out) {
+        // C 在 mem_chain 里先排除了短于 min_seed_len 的 read
+        if seq.len() < opt.min_seed_len as usize {
+            continue;
+        }
+        seed::collect_plain(opt, fm, seq, &mut buf);
+        let (want, got) = (sorted(&buf.mem), sorted(out));
+        seen += want.len();
+        if got != want {
+            fail(
+                "seeds",
+                round,
+                format!(
+                    "k={} r={} s={} y={} kmer={} primary={} l2={:?}\nquery {seq:?}\nwant {want:?}\ngot  {got:?}",
+                    opt.min_seed_len, opt.split_factor, opt.split_width, opt.max_mem_intv, fm.kmers.k, plain.primary, plain.l2
+                ),
+            );
+        }
+    }
+    seen
+}
+
+/// 分成随意的几段转换
+fn convert(rng: &mut Rng, plain: &Plain, region: u32) -> Rank {
+    // 各分区起点之前的累计数
+    let mut high = Vec::new();
+    let mut count = [0u64; 4];
+    for i in 0..plain.blocks.len() * 16 {
+        if i % (1 << region.min(20)) == 0 && (i >> region) == high.len() {
+            high.push(count);
+        }
+        let word = plain.blocks[i / 128 * 8 + 4 + i % 128 / 32].rotate_left(32);
+        let c = (word >> ((31 - i % 32) * 2) & 3) as usize;
+        for at_least in 1..c + 1 {
+            count[at_least] += 1;
+        }
+    }
+    let mut rank = Rank { blocks: Vec::new(), high, region, primary: plain.primary, l2: plain.l2 };
+    let n = plain.blocks.len() / 8;
+    let mut blocks = Vec::with_capacity(n * 2);
+    let mut from = 0;
+    while from < n {
+        let to = from + 1 + rng.below(n - from);
+        rank.convert(&plain.blocks[from * 8..to * 8], from, &mut blocks.spare_capacity_mut()[..(to - from) * 2]);
+        unsafe { blocks.set_len(to * 2) };
+        from = to;
+    }
+    rank.blocks = blocks;
+    rank
+}
+
+fn kmers(rank: &Rank, k: usize) -> Kmers {
+    let mut table = mems::singles(rank);
+    for _ in 1..k {
+        let n = table.len() * 4;
+        let mut longer = Vec::with_capacity(n);
+        mems::lengthen(rank, &table, &mut longer.spare_capacity_mut()[..n]);
+        unsafe { longer.set_len(n) };
+        table = longer;
+    }
+    Kmers { k, table }
 }
 
 fn test_rank(rng: &mut Rng, rounds: usize) {
-    let (mut extends, mut locates) = (0, 0);
+    let (mut extends, mut locates, mut seeds_seen) = (0, 0, 0);
     for round in 0..rounds {
-        let plain = index(rng);
+        let (plain, pac, l_pac) = index(rng);
         let region = rng.pick(&[6, 7, 9, 32]);
-        let mut rank = Rank { blocks: Vec::new(), high: Vec::new(), region, primary: plain.primary, l2: plain.l2 };
-        rank.append(&plain.blocks, &mut [0; 4]);
+        let rank = convert(rng, &plain, region);
         for _ in 0..200 {
             let c = rng.below(4);
             let mut x = [plain.l2[c] + 1, plain.l2[3 - c] + 1, plain.l2[c + 1] - plain.l2[c]];
@@ -340,8 +472,44 @@ fn test_rank(rng: &mut Rng, rounds: usize) {
         if rows != want {
             fail("Rank::locate", round, format!("region={region} {asked:?}\nwant {want:?}\ngot  {rows:?}"));
         }
+
+        // 种子搜索：两种写法找到的集合应当相同
+        let kmers = kmers(&rank, 1 + rng.below(5));
+        let fm = Finder { rank: &rank, kmers: &kmers, sa: &plain.sa, sa_shift: plain.sa_shift, pac: &pac, l_pac: l_pac as u64 };
+        let rarest = (0..4).map(|c| plain.l2[c + 1] - plain.l2[c]).min().unwrap();
+        if rarest == 0 {
+            continue;
+        }
+        for _ in 0..4 {
+            let mut opt = MemOpt::new();
+            opt.min_seed_len = kmers.k as i32 + rng.below(20) as i32;
+            opt.split_factor = rng.pick(&[1.0, 1.5, 10.0, 0.2]);
+            opt.split_width = rng.below(rarest.min(12) as usize) as i32;
+            opt.max_mem_intv = rng.pick(&[0, 1, 5, 20, 1000]);
+            let mut reads: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..rng.below(70) {
+                // 参考的几段拼起来，夹着错误和 N
+                let mut seq = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    let (from, len) = (rng.below(2 * l_pac), rng.below(150));
+                    for p in from..(from + len).min(2 * l_pac) {
+                        let forward = if p < l_pac { p } else { 2 * l_pac - 1 - p };
+                        let c = pac[forward / 4] >> ((3 - forward % 4) * 2) & 3;
+                        let c = if p < l_pac { c } else { 3 - c };
+                        match rng.below(120) {
+                            0 => seq.push(rng.pick(&[4, 4, 5])),
+                            1 | 2 | 3 => seq.push(rng.below(4) as u8),
+                            4 => {}
+                            _ => seq.push(c),
+                        }
+                    }
+                }
+                reads.push(seq);
+            }
+            seeds_seen += compare_seeds(&opt, &fm, &plain, &reads, round);
+        }
     }
-    println!("rank: {rounds} indexes, {extends} extensions, {locates} suffix array lookups");
+    println!("rank: {rounds} indexes, {extends} extensions, {locates} suffix array lookups, {seeds_seen} seeds");
 }
 
 fn main() {

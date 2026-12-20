@@ -1,10 +1,13 @@
 //! 每个工作线程一份的可重用内存，免得每条 read 都重新分配。
 
-use crate::chain::ChainBuf;
+use crate::chain::{ChainBuf, Located};
 use crate::ksw::KswBuf;
+use crate::pair::Rescues;
 
 pub struct Scratch {
+    pub located: Located,
     pub chain: ChainBuf,
+    pub rescues: Rescues,
     pub align: AlignBuf,
 }
 
@@ -22,7 +25,9 @@ pub struct AlignBuf {
 impl Scratch {
     pub fn new() -> Scratch {
         Scratch {
+            located: Located::new(),
             chain: ChainBuf::new(),
+            rescues: Rescues::new(),
             align: AlignBuf {
                 ksw: KswBuf::new(),
                 rseq: Vec::new(),

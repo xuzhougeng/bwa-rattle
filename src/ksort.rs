@@ -39,6 +39,18 @@ fn combsort<T: Copy, F: Fn(&T, &T) -> bool>(a: &mut [T], lt: &F) {
     }
 }
 
+/// 同 introsort，但只挪动取出的键和下标，最后再一次排好；元素大时快得多，最终次序相同
+pub fn introsort_by<T: Copy, K: Copy>(a: &mut [T], key: impl Fn(&T) -> K, lt: impl Fn(&K, &K) -> bool) {
+    let mut keys: Vec<(K, u32)> = a.iter().enumerate().map(|(i, x)| (key(x), i as u32)).collect();
+    introsort(&mut keys, |x, y| lt(&x.0, &y.0));
+    if keys.iter().enumerate().any(|(i, k)| k.1 as usize != i) {
+        let old = a.to_vec();
+        for (to, k) in a.iter_mut().zip(&keys) {
+            *to = old[k.1 as usize];
+        }
+    }
+}
+
 pub fn introsort<T: Copy, F: Fn(&T, &T) -> bool>(a: &mut [T], lt: F) {
     let n = a.len();
     if n < 2 {

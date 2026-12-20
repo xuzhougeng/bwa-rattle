@@ -210,13 +210,17 @@ pub fn extend_chain(
                     debug_bases("*** Left ref:   ", rev_ref);
                     debug_bases("*** Left query: ", rev_query);
                 }
-                let x = ksw::extend(ksw, opt, rev_query, rev_ref, aw[0], opt.pen_clip5, seed_score);
+                let far = (aw[0] >> 1) + (aw[0] >> 2);
+                // 偏得太远就要换更宽的带重来，这一次的结果用不上，调试时才打印。这时得分已经超过初值，
+                // 不会等于 prev；下一轮是最后一轮，也不再看 prev
+                let give_up = if i + 1 < MAX_BAND_TRY && !out::debugging() { far } else { i32::MAX };
+                let x = ksw::extend(ksw, opt, rev_query, rev_ref, aw[0], opt.pen_clip5, seed_score, give_up);
                 debug!(
                     "*** Left extension: prev_score={}; score={}; bandwidth={}; max_off_diagonal_dist={}\n",
                     prev, x.score, aw[0], x.max_off
                 );
                 i += 1;
-                if x.score == prev || x.max_off < (aw[0] >> 1) + (aw[0] >> 2) || i == MAX_BAND_TRY {
+                if x.score == prev || x.max_off < far || i == MAX_BAND_TRY {
                     break x;
                 }
                 prev = x.score;
@@ -253,13 +257,17 @@ pub fn extend_chain(
                     debug_bases("*** Right ref:   ", right_ref);
                     debug_bases("*** Right query: ", right_query);
                 }
-                let x = ksw::extend(ksw, opt, right_query, right_ref, aw[1], opt.pen_clip3, sc0);
+                let far = (aw[1] >> 1) + (aw[1] >> 2);
+                // 偏得太远就要换更宽的带重来，这一次的结果用不上，调试时才打印。这时得分已经超过初值，
+                // 不会等于 prev；下一轮是最后一轮，也不再看 prev
+                let give_up = if i + 1 < MAX_BAND_TRY && !out::debugging() { far } else { i32::MAX };
+                let x = ksw::extend(ksw, opt, right_query, right_ref, aw[1], opt.pen_clip3, sc0, give_up);
                 debug!(
                     "*** Right extension: prev_score={}; score={}; bandwidth={}; max_off_diagonal_dist={}\n",
                     prev, x.score, aw[1], x.max_off
                 );
                 i += 1;
-                if x.score == prev || x.max_off < (aw[1] >> 1) + (aw[1] >> 2) || i == MAX_BAND_TRY {
+                if x.score == prev || x.max_off < far || i == MAX_BAND_TRY {
                     break x;
                 }
                 prev = x.score;

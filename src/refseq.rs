@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use crate::bases;
 use crate::cnum::{at, is_space, strtol};
 use crate::out;
 
@@ -181,30 +182,15 @@ impl RefSeq {
         if b == e { b } else { -1 }
     }
 
-    #[inline]
-    fn base(&self, pos: i64) -> u8 {
-        (self.pac[(pos >> 2) as usize] >> ((!pos & 3) << 1)) & 3
-    }
-
     /// bns_get_seq：取 [beg, end)，截到参考范围内；跨正反链分界时为空
     pub fn get_seq(&self, beg: i64, end: i64, seq: &mut Vec<u8>) {
         seq.clear();
         let (mut beg, mut end) = if end < beg { (end, beg) } else { (beg, end) };
         end = end.min(self.l_pac << 1);
         beg = beg.max(0);
-        if beg >= self.l_pac {
-            seq.reserve((end - beg).max(0) as usize);
-            let mut k = (self.l_pac << 1) - 1 - beg;
-            let last = (self.l_pac << 1) - 1 - end;
-            while k > last {
-                seq.push(3 - self.base(k));
-                k -= 1;
-            }
-        } else if end <= self.l_pac {
-            seq.reserve((end - beg).max(0) as usize);
-            for k in beg..end {
-                seq.push(self.base(k));
-            }
+        if beg < end && (beg >= self.l_pac || end <= self.l_pac) {
+            assert!((self.l_pac - 1) >> 2 < self.pac.len() as i64);
+            bases::unpack(&self.pac, self.l_pac as u64, beg as u64, (end - beg) as usize, seq);
         }
     }
 

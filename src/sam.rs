@@ -9,7 +9,7 @@ use crate::out::{base_char, debug};
 use crate::refseq::RefSeq;
 use crate::region::{self, Region};
 use crate::scratch::AlignBuf;
-use crate::seqio::Read;
+use crate::seqio::{self, Read};
 
 /// 输出时用到的不变信息
 pub struct Target<'a> {
@@ -330,7 +330,7 @@ pub fn write_record(t: &Target, out: &mut Vec<u8>, s: &Read, list: &[Aln], which
     }
     if !s.comment.is_empty() {
         out.push(b'\t');
-        out.extend_from_slice(&s.comment);
+        out.extend_from_slice(seqio::until_nul(&s.comment));
     }
     if opt.has(opts::F_REF_HDR) && rid >= 0 && !contigs[rid as usize].anno.is_empty() {
         out.extend_from_slice(b"\tXR:Z:");

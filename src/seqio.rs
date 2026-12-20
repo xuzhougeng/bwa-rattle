@@ -163,6 +163,9 @@ impl Reader {
         if n > 2 && read.name[n - 2] == b'/' && is_digit(read.name[n - 1]) {
             read.name.truncate(n - 2);
         }
+        // 名字以后都当 C 字符串用
+        let n = until_nul(&read.name).len();
+        read.name.truncate(n);
         for c in read.seq.iter_mut() {
             *c = self.encode[*c as usize];
         }
@@ -173,6 +176,11 @@ impl Reader {
     pub fn truncated(&self) -> bool {
         self.source.truncated
     }
+}
+
+/// C 字符串：到第一个 NUL 为止
+pub fn until_nul(s: &[u8]) -> &[u8] {
+    &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
 }
 
 /// bseq_read：读一批，总碱基数达到 `chunk_size` 为止；有第二个文件时两端交错存放

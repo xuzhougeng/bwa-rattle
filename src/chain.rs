@@ -3,6 +3,7 @@
 use crate::btree::BTree;
 use crate::fmindex::FmIndex;
 use crate::ksort;
+use crate::mems::{Intv, LOCATED};
 use crate::opts::MemOpt;
 use crate::out::{self, debug};
 use crate::refseq::RefSeq;
@@ -47,10 +48,6 @@ const END: u32 = u32::MAX;
 pub struct ChainBuf {
     pub chains: Vec<Chain>,
     pub seeds: Vec<Seed>,
-    seeding: SeedBuf,
-    /// 各种子在后缀数组里的行号，随后换成坐标；`hits` 是每个种子有几行
-    rows: Vec<u64>,
-    hits: Vec<i32>,
     tree: BTree,
     growing: Vec<Growing>,
     links: Vec<(Seed, u32)>,
@@ -63,15 +60,66 @@ impl ChainBuf {
         ChainBuf {
             chains: Vec::new(),
             seeds: Vec::new(),
-            seeding: SeedBuf::new(),
-            rows: Vec::new(),
-            hits: Vec::new(),
             tree: BTree::new(),
             growing: Vec::new(),
             links: Vec::new(),
             order: Vec::new(),
             kept: Vec::new(),
         }
+    }
+}
+
+/// 一组 read 的种子和它们的坐标。成组查询能让各次内存等待重叠
+pub struct Located {
+    seeding: SeedBuf,
+    mems: Vec<Vec<Intv>>,
+    /// 各种子在后缀数组里的行号，随后换成坐标
+    rows: Vec<u64>,
+    /// 每个种子有几行
+    hits: Vec<i32>,
+    /// 每条 read 的 rows 和 hits 从哪里开始
+    starts: Vec<(usize, usize)>,
+}
+
+impl Located {
+    pub fn new() -> Located {
+        Located { seeding: SeedBuf::new(), mems: Vec::new(), rows: Vec::new(), hits: Vec::new(), starts: Vec::new() }
+    }
+
+    /// 找出各条 read 的种子，并查出坐标
+    pub fn find(&mut self, opt: &MemOpt, fm: &FmIndex, refseq: &RefSeq, reads: &[&[u8]]) {
+        if self.mems.len() < reads.len() {
+            self.mems.resize_with(reads.len(), Vec::new);
+        }
+        let mems = &mut self.mems[..reads.len()];
+        seed::collect(opt, &fm.finder(refseq), reads, mems, &mut self.seeding);
+        self.rows.clear();
+        self.hits.clear();
+        self.starts.clear();
+        let max_occ = opt.max_occ as i64 as u64;
+        for (mem, seq) in mems.iter_mut().zip(reads) {
+            if (seq.len() as i64) < opt.min_seed_len as i64 {
+                mem.clear();
+            }
+            self.starts.push((self.rows.len(), self.hits.len()));
+            for p in mem.iter() {
+                if p.x[1] == LOCATED {
+                    self.rows.push(p.x[0] | 1 << 63);
+                    self.hits.push(1);
+                    continue;
+                }
+                // 太多的只取 max_occ 个，均匀分布
+                let step = if p.x[2] > max_occ { (p.x[2] / max_occ) as i32 as i64 } else { 1 };
+                let (mut k, mut count) = (0i64, 0);
+                while (k as u64) < p.x[2] && count < opt.max_occ {
+                    self.rows.push(p.x[0] + k as u64);
+                    k += step;
+                    count += 1;
+                }
+                self.hits.push(count);
+            }
+        }
+        fm.locate(&mut self.rows);
     }
 }
 
@@ -104,14 +152,14 @@ fn merge(opt: &MemOpt, l_pac: i64, c: &mut Growing, p: &Seed, rid: i32, links: &
     false
 }
 
-/// mem_chain
-pub fn build(opt: &MemOpt, fm: &FmIndex, refseq: &RefSeq, seq: &[u8], buf: &mut ChainBuf) {
+/// mem_chain：用 `found` 里第 i 条 read 的种子成链
+pub fn build(opt: &MemOpt, refseq: &RefSeq, seq: &[u8], found: &Located, i: usize, buf: &mut ChainBuf) {
     buf.chains.clear();
     buf.seeds.clear();
     if (seq.len() as i64) < opt.min_seed_len as i64 {
         return;
     }
-    seed::collect(opt, fm, seq, &mut buf.seeding);
+    let mem = &found.mems[i][..];
     buf.tree.clear();
     buf.growing.clear();
     buf.links.clear();
@@ -119,7 +167,7 @@ pub fn build(opt: &MemOpt, fm: &FmIndex, refseq: &RefSeq, seq: &[u8], buf: &mut 
 
     // 重复种子覆盖的长度
     let (mut b, mut e, mut l_rep) = (0, 0, 0);
-    for p in buf.seeding.mem.iter() {
+    for p in mem {
         if p.x[2] <= max_occ {
             continue;
         }
@@ -133,25 +181,10 @@ pub fn build(opt: &MemOpt, fm: &FmIndex, refseq: &RefSeq, seq: &[u8], buf: &mut 
     }
     l_rep += e - b;
 
-    // 先一起查出所有种子的坐标。太多的只取 max_occ 个，均匀分布
-    buf.rows.clear();
-    buf.hits.clear();
-    for p in buf.seeding.mem.iter() {
-        let step = if p.x[2] > max_occ { (p.x[2] / max_occ) as i32 as i64 } else { 1 };
-        let (mut k, mut count) = (0i64, 0);
-        while (k as u64) < p.x[2] && count < opt.max_occ {
-            buf.rows.push(p.x[0] + k as u64);
-            k += step;
-            count += 1;
-        }
-        buf.hits.push(count);
-    }
-    fm.locate(&mut buf.rows);
-
-    let mut at = 0;
-    for (p, &count) in buf.seeding.mem.iter().zip(&buf.hits) {
+    let (mut at, hits) = found.starts[i];
+    for (p, &count) in mem.iter().zip(&found.hits[hits..]) {
         let len = p.qend() - p.qbeg();
-        for &rbeg in &buf.rows[at..at + count as usize] {
+        for &rbeg in &found.rows[at..at + count as usize] {
             let rbeg = rbeg as i64;
             let rid = refseq.intv2rid(rbeg, rbeg + len as i64);
             if rid < 0 {

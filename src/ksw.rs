@@ -10,9 +10,12 @@
 use std::simd::prelude::*;
 
 use crate::banded;
+use crate::diag;
+use crate::flock;
 use crate::mathx::c_int;
 use crate::opts::MemOpt;
-use crate::striped::{self, Rows, Scoring};
+use crate::slim;
+use crate::striped::{self, Job, Rows, Scoring};
 use crate::wide;
 
 #[derive(Clone, Copy, Default)]
@@ -30,8 +33,13 @@ pub struct KswBuf {
     wide32: Wide<i32>,
     /// 末尾有余量的查询序列
     codes: Vec<u8>,
+    /// 末尾有余量的参考序列
+    reference: Vec<u8>,
+    lanes: Vec<u8>,
+    lanes16: Vec<u16>,
     bytes: Rows<u8x32>,
     words: Rows<i16x16>,
+    flock: flock::Space,
 }
 
 /// 向量化延伸和全局比对的两行得分和几行草稿
@@ -58,8 +66,12 @@ impl KswBuf {
             wide16: Wide::new(),
             wide32: Wide::new(),
             codes: Vec::new(),
+            reference: Vec::new(),
+            lanes: Vec::new(),
+            lanes16: Vec::new(),
             bytes: Rows::new(),
             words: Rows::new(),
+            flock: flock::Space::new(),
         }
     }
 }
@@ -85,9 +97,26 @@ pub struct Extension {
     pub max_off: i32,
 }
 
-/// ksw_extend2。先试 `extend_diagonal`，不行再按得分范围选向量版或标量版；三者结果相同。
-pub fn extend(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8], w: i32, end_bonus: i32, h0: i32) -> Extension {
+/// ksw_extend2。先试能用 8 位得分的几种，不行再按得分范围选向量版或标量版；
+/// 结果都相同，只是 gscore 不大于 0 或者不大于 score - end_bonus 时，它和 gtle 没有意义。
+/// max_off 达到 `give_up` 时，其余字段也没有意义。
+pub fn extend(
+    buf: &mut KswBuf,
+    opt: &MemOpt,
+    query: &[u8],
+    target: &[u8],
+    w: i32,
+    end_bonus: i32,
+    h0: i32,
+    give_up: i32,
+) -> Extension {
     if let Some(x) = extend_diagonal(opt, query, target, w, h0) {
+        return x;
+    }
+    if let Some(x) = extend_slim(buf, opt, query, target, w, end_bonus, h0) {
+        return x;
+    }
+    if let Some(x) = extend_diag(buf, opt, query, target, w, end_bonus, h0, give_up) {
         return x;
     }
     match extend_wide(buf, opt, query, target, w, end_bonus, h0) {
@@ -133,6 +162,101 @@ fn narrowed(opt: &MemOpt, qlen: i32, w: i32, end_bonus: i32) -> i32 {
     let max_ins = c_int(reach.wrapping_sub(opt.o_ins) as f64 / opt.e_ins as f64 + 1.0).max(1);
     let max_del = c_int(reach.wrapping_sub(opt.o_del) as f64 / opt.e_del as f64 + 1.0).max(1);
     w.min(max_ins).min(max_del)
+}
+
+/// 只算对角线附近的延伸；参数超出范围，或者不能确定结果与完整计算相同时返回 None
+pub fn extend_slim(
+    buf: &mut KswBuf,
+    opt: &MemOpt,
+    query: &[u8],
+    target: &[u8],
+    w: i32,
+    end_bonus: i32,
+    h0: i32,
+) -> Option<Extension> {
+    let best = max_score(opt);
+    let bias = -(opt.mat.iter().map(|&s| s as i32).min().unwrap().min(0));
+    let costs = [opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
+    if h0 <= 0
+        || query.is_empty()
+        || best <= 0
+        || costs.iter().any(|&c| c < 0 || c > 100)
+        || h0 as i64 + query.len() as i64 * best as i64 + bias as i64 > 255
+        || narrowed(opt, query.len() as i32, w, end_bonus) < slim::REACH
+    {
+        return None;
+    }
+    let costs = wide::Costs {
+        oe_del: opt.o_del + opt.e_del,
+        e_del: opt.e_del,
+        oe_ins: opt.o_ins + opt.e_ins,
+        e_ins: opt.e_ins,
+        zdrop: opt.zdrop,
+    };
+    buf.codes.clear();
+    buf.codes.resize(slim::MARGIN, slim::PADDING);
+    buf.codes.extend(query.iter().map(|&q| q & 7));
+    buf.codes.resize(query.len() + 2 * slim::MARGIN, slim::PADDING);
+    let r = slim::extend(&buf.codes, target, &opt.mat, costs, best, bias, h0)?;
+    Some(Extension { score: r[0], qle: r[1], tle: r[2], gtle: r[3], gscore: r[4], max_off: r[5] })
+}
+
+/// 沿反对角线推进的延伸，得分用 8 位或 16 位；参数超出范围，或者不能确定结果与完整计算相同时返回 None。
+/// 哪些字段可能没有意义，同 `extend`。
+pub fn extend_diag(
+    buf: &mut KswBuf,
+    opt: &MemOpt,
+    query: &[u8],
+    target: &[u8],
+    w: i32,
+    end_bonus: i32,
+    h0: i32,
+    give_up: i32,
+) -> Option<Extension> {
+    let costs = [opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
+    if h0 <= 0
+        || query.is_empty()
+        || opt.a < 1
+        || opt.a > 4
+        || opt.b < 0
+        || opt.b > 16
+        || costs.iter().any(|&c| c < 0 || c > 100)
+        || h0 as i64 + query.len() as i64 * 4 > 1 << 29
+        || target.len() > 1 << 20
+    {
+        return None;
+    }
+    let w = narrowed(opt, query.len() as i32, w, end_bonus);
+    if w < 0 || w > 1000 {
+        return None;
+    }
+    let (codes, reference) = (&mut buf.codes, &mut buf.reference);
+    codes.clear();
+    codes.extend(query.iter().rev());
+    codes.resize(query.len() + diag::MARGIN, diag::QUERY_PAD);
+    reference.clear();
+    reference.extend_from_slice(target);
+    reference.resize(target.len() + diag::MARGIN, diag::TARGET_PAD);
+    if codes[..query.len()].iter().chain(target).any(|&c| c > 3) {
+        return None;
+    }
+    let costs = wide::Costs {
+        oe_del: opt.o_del + opt.e_del,
+        e_del: opt.e_del,
+        oe_ins: opt.o_ins + opt.e_ins,
+        e_ins: opt.e_ins,
+        zdrop: opt.zdrop,
+    };
+    // 带内得分相差太大时 8 位放不下，中途会放弃
+    let mut r = None;
+    if w <= 127 && w * costs.e_del.max(costs.e_ins) <= 127 {
+        r = diag::extend_u8(&mut buf.lanes, codes, reference, opt.a, opt.b, costs, w, h0, end_bonus, give_up);
+    }
+    if r.is_none() {
+        r = diag::extend_u16(&mut buf.lanes16, codes, reference, opt.a, opt.b, costs, w, h0, end_bonus, give_up);
+    }
+    let r = r?;
+    Some(Extension { score: r[0], qle: r[1], tle: r[2], gtle: r[3], gscore: r[4], max_off: r[5] })
 }
 
 /// 用 16 位或 32 位车道的延伸；参数超出它们的范围时返回 None
@@ -556,58 +680,48 @@ pub struct Local {
 }
 
 pub const NO_LOCAL: Local = Local { score: 0, te: -1, qe: -1, score2: -1, te2: -1, tb: -1, qb: -1 };
+/// 凑够这么多件才值得并排做
+const MIN_FLOCK: usize = 14;
 /// 大于任何 16 位得分，相当于不设阈值
 const NEVER: i32 = 0x10000;
 
-/// ksw_align2：把一条查询与若干目标各做一次局部比对，结果依次放进 `out`。
-/// `narrow` 用 8 位得分，否则 16 位；`min_sub` 是记录次优得分的下限，主得分低于它时不求起点。
-pub fn align_many(
-    buf: &mut KswBuf,
-    opt: &MemOpt,
-    query: &[u8],
-    targets: &[&[u8]],
-    narrow: bool,
-    min_sub: Option<i32>,
-    out: &mut Vec<Local>,
-) {
+/// ksw_align2：对每一对（查询，目标）做局部比对，结果依次放进 `out`。`min_sub` 是记录次优得分的下限，
+/// 主得分低于它时不求起点，其余字段也没有意义。
+/// 查询短到得分不会超过 250 的用 8 位得分，其余用 16 位，与 mem_matesw 相同。目标里不能有 N。
+pub fn align_many(buf: &mut KswBuf, opt: &MemOpt, pairs: &[(&[u8], &[u8])], min_sub: i32, out: &mut Vec<Local>) {
     out.clear();
-    out.resize(targets.len(), NO_LOCAL);
-    striped(buf, opt, query, targets, narrow, min_sub.unwrap_or(NEVER), &vec![NEVER; targets.len()], out);
+    out.resize(pairs.len(), NO_LOCAL);
+    let narrow: Vec<bool> = pairs.iter().map(|p| (p.0.len() as i32).wrapping_mul(opt.a) < 250).collect();
+    let jobs: Vec<Job> = pairs.iter().map(|p| Job { query: p.0, target: p.1, end: NEVER }).collect();
+    striped(buf, opt, &jobs, &narrow, min_sub, out);
 
-    // 把两条序列到终点为止的部分反过来再比一次，终点就是原来的起点。查询终点相同的一起做
-    let mut left: Vec<usize> = (0..targets.len()).filter(|&i| !min_sub.is_some_and(|least| out[i].score < least)).collect();
-    let (mut rev_query, mut rev_targets) = (Vec::new(), Vec::new());
-    let (mut ends, mut found) = (Vec::new(), Vec::new());
-    while let Some(&first) = left.first() {
-        let qe = out[first].qe;
-        let (now, later): (Vec<usize>, Vec<usize>) = left.iter().partition(|&&i| out[i].qe == qe);
-        left = later;
-        rev_query.clear();
-        rev_query.extend(query[..(qe + 1) as usize].iter().rev());
-        rev_targets.clear();
-        ends.clear();
-        for &i in &now {
-            let (head, tail) = targets[i].split_at((out[i].te + 1) as usize);
-            rev_targets.extend(head.iter().rev());
-            rev_targets.extend_from_slice(tail);
-            ends.push(out[i].score & 0xffff);
-        }
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(now.len());
-        let mut rest = &rev_targets[..];
-        for &i in &now {
-            let (own, others) = rest.split_at(targets[i].len());
-            slices.push(own);
-            rest = others;
-        }
-        found.clear();
-        found.resize(now.len(), NO_LOCAL);
-        striped(buf, opt, &rev_query, &slices, narrow, NEVER, &ends, &mut found);
-        for (&i, rr) in now.iter().zip(&found) {
-            let r = &mut out[i];
-            if r.score == rr.score {
-                r.tb = r.te - rr.te;
-                r.qb = r.qe - rr.qe;
-            }
+    // 把两条序列到终点为止的部分反过来再比一次，终点就是原来的起点
+    let again: Vec<usize> = (0..pairs.len()).filter(|&i| out[i].score >= min_sub).collect();
+    let mut pool: Vec<u8> = Vec::with_capacity(again.iter().map(|&i| pairs[i].0.len() + pairs[i].1.len()).sum());
+    let mut spans = Vec::with_capacity(again.len());
+    for &i in &again {
+        let (query, target) = pairs[i];
+        let from = pool.len();
+        pool.extend(query[..(out[i].qe + 1) as usize].iter().rev());
+        let mid = pool.len();
+        let (head, tail) = target.split_at((out[i].te + 1) as usize);
+        pool.extend(head.iter().rev());
+        pool.extend_from_slice(tail);
+        spans.push((from, mid, pool.len()));
+    }
+    let jobs: Vec<Job> = again
+        .iter()
+        .zip(&spans)
+        .map(|(&i, &(from, mid, to))| Job { query: &pool[from..mid], target: &pool[mid..to], end: out[i].score & 0xffff })
+        .collect();
+    let narrow: Vec<bool> = again.iter().map(|&i| narrow[i]).collect();
+    let mut found = vec![NO_LOCAL; again.len()];
+    striped(buf, opt, &jobs, &narrow, NEVER, &mut found);
+    for (&i, rr) in again.iter().zip(&found) {
+        let r = &mut out[i];
+        if r.score == rr.score {
+            r.tb = r.te - rr.te;
+            r.qb = r.qe - rr.qe;
         }
     }
 }
@@ -615,20 +729,12 @@ pub fn align_many(
 /// 只求局部比对的得分，用 16 位
 pub fn local_score(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8]) -> i32 {
     let mut r = [NO_LOCAL];
-    striped(buf, opt, query, &[target], false, NEVER, &[NEVER], &mut r);
+    striped(buf, opt, &[Job { query, target, end: NEVER }], &[false], NEVER, &mut r);
     r[0].score
 }
 
-fn striped(
-    buf: &mut KswBuf,
-    opt: &MemOpt,
-    query: &[u8],
-    targets: &[&[u8]],
-    narrow: bool,
-    min_score: i32,
-    ends: &[i32],
-    out: &mut [Local],
-) {
+/// 把查询长度和得分位数相同的放在一起做
+fn striped(buf: &mut KswBuf, opt: &MemOpt, jobs: &[Job], narrow: &[bool], min_score: i32, out: &mut [Local]) {
     let s = Scoring {
         mat: &opt.mat,
         top: max_score(opt),
@@ -637,10 +743,60 @@ fn striped(
         o_ins: opt.o_ins,
         e_ins: opt.e_ins,
     };
-    if narrow {
-        striped::local_u8(&mut buf.bytes, s, query, targets, min_score, ends, out);
-    } else {
-        striped::local_i16(&mut buf.words, s, query, targets, min_score, ends, out);
+    let bias = -(opt.mat[..25].iter().map(|&s| s as i32).min().unwrap().min(0));
+    let costs = [opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
+    let fits = opt.a >= 1 && opt.b >= 0 && opt.o_ins > 0 && costs.iter().all(|&c| c >= 0 && c <= 100);
+    let flocks = |i: usize| {
+        let job = &jobs[i];
+        fits
+            && min_score > 0
+            && job.end > 0
+            && narrow[i]
+            && !job.query.is_empty()
+            && !job.target.is_empty()
+            && job.query.len() as i32 * opt.a + bias < 255
+            && job.query.iter().all(|&c| c < 5)
+    };
+    // 能并排做的排在前面：求起点时（给了 end）按要比的行数排，其余按查询长度
+    let kind = |i: usize| {
+        let order = if jobs[i].end < NEVER { -jobs[i].end } else { jobs[i].query.len() as i32 };
+        (!flocks(i), narrow[i], if flocks(i) { order } else { jobs[i].query.len() as i32 })
+    };
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    if (1..jobs.len()).any(|i| kind(i) != kind(0)) {
+        order.sort_by_key(|&i| kind(i));
+    }
+    let (mut now, mut found): (Vec<Job>, Vec<Local>) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while at < order.len() {
+        let first = order[at];
+        // 太少时并排做不划算
+        let same = |i: usize| jobs[first].end < NEVER && jobs[i].end < NEVER || jobs[i].query.len() == jobs[first].query.len();
+        let mut n = 0;
+        if flocks(first) {
+            n = order[at..].iter().take(flock::LANES).take_while(|&&i| flocks(i) && same(i)).count();
+        }
+        let together = n >= MIN_FLOCK;
+        if !together {
+            let alike = |i: usize| jobs[i].query.len() == jobs[first].query.len() && narrow[i] == narrow[first];
+            n = order[at..].iter().take_while(|&&i| alike(i)).count();
+        }
+        let group = &order[at..at + n];
+        now.clear();
+        now.extend(group.iter().map(|&i| jobs[i]));
+        found.clear();
+        found.resize(n, NO_LOCAL);
+        if together {
+            flock::local(&mut buf.flock, s, bias, &now, min_score, &mut found);
+        } else if narrow[first] {
+            striped::local_u8(&mut buf.bytes, s, &now, min_score, &mut found);
+        } else {
+            striped::local_i16(&mut buf.words, s, &now, min_score, &mut found);
+        }
+        for (&i, r) in group.iter().zip(&found) {
+            out[i] = *r;
+        }
+        at += n;
     }
 }
 

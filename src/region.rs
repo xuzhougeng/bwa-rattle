@@ -100,15 +100,11 @@ pub fn dedup(opt: &MemOpt, mut patching: Option<Patching>, a: &mut Vec<Region>) 
         return;
     }
     let gap = opt.max_chain_gap as i64;
-    ksort::introsort(a, |x, y| x.re < y.re); // 按终点排，不是起点
+    ksort::introsort_by(a, |r| r.re, |x, y| x < y); // 按终点排，不是起点
     for i in 1..a.len() {
-        if a[i].rid != a[i - 1].rid || a[i].rb >= a[i - 1].re + gap {
-            continue;
-        }
-        let mut j = i;
-        while j > 0 {
-            j -= 1;
-            let (p, q) = (a[i], a[j]);
+        let (before, rest) = a.split_at_mut(i);
+        let p = &mut rest[0];
+        for q in before.iter_mut().rev() {
             if p.rid != q.rid || p.rb >= q.re + gap {
                 break;
             }
@@ -121,15 +117,14 @@ pub fn dedup(opt: &MemOpt, mut patching: Option<Patching>, a: &mut Vec<Region>) 
             let mq = (q.qe - q.qb).min(p.qe - p.qb);
             if or as f32 > opt.mask_level_redun * mr as f32 && oq as f32 > opt.mask_level_redun * mq as f32 {
                 if p.score < q.score {
-                    a[i].qe = p.qb;
+                    p.qe = p.qb;
                     break;
                 }
-                a[j].qe = q.qb;
+                q.qe = q.qb;
             } else if q.rb < p.rb {
                 if let Some(with) = &mut patching {
-                    if let Some((score, w)) = patch(opt, with, &q, &p) {
+                    if let Some((score, w)) = patch(opt, with, q, p) {
                         // 把 q 并入 p
-                        let p = &mut a[i];
                         p.seedcov = p.seedcov.max(q.seedcov);
                         p.sub = p.sub.max(q.sub);
                         p.csub = p.csub.max(q.csub);
@@ -138,14 +133,18 @@ pub fn dedup(opt: &MemOpt, mut patching: Option<Patching>, a: &mut Vec<Region>) 
                         p.score = score;
                         p.truesc = score;
                         p.w = w;
-                        a[j].qb = q.qe;
+                        q.qb = q.qe;
                     }
                 }
             }
         }
     }
     a.retain(|r| r.qe > r.qb);
-    ksort::introsort(a, |x, y| x.score > y.score || (x.score == y.score && (x.rb < y.rb || (x.rb == y.rb && x.qb < y.qb))));
+    ksort::introsort_by(
+        a,
+        |r| (r.score, r.rb, r.qb),
+        |x, y| x.0 > y.0 || (x.0 == y.0 && (x.1 < y.1 || (x.1 == y.1 && x.2 < y.2))),
+    );
     for i in 1..a.len() {
         if a[i].score == a[i - 1].score && a[i].rb == a[i - 1].rb && a[i].qb == a[i - 1].qb {
             a[i].qe = a[i].qb;
@@ -159,6 +158,102 @@ pub fn dedup(opt: &MemOpt, mut patching: Option<Patching>, a: &mut Vec<Region>) 
         }
     }
     a.truncate(m);
+}
+
+/// 去重时 p（终点靠后）和 q 是否会相遇
+fn meets(gap: i64, q: &Region, p: &Region) -> bool {
+    p.rid == q.rid && p.rb < q.re + gap
+}
+
+/// 两个区域是否重复，判断方法同 `dedup`。q 的终点不在 p 之后
+fn redundant(opt: &MemOpt, q: &Region, p: &Region) -> bool {
+    let or = q.re - p.rb;
+    let oq = if q.qb < p.qb { q.qe - p.qb } else { p.qe - q.qb };
+    let mr = (q.re - q.rb).min(p.re - p.rb);
+    let mq = (q.qe - q.qb).min(p.qe - p.qb);
+    or as f32 > opt.mask_level_redun * mr as f32 && oq as f32 > opt.mask_level_redun * mq as f32
+}
+
+/// 去重以后的次序
+fn rank(r: &Region) -> (i32, i64, i32) {
+    (r.score.wrapping_neg(), r.rb, r.qb)
+}
+
+/// 再去重（不合并）也不会变的列表：次序没有并列，两两不重复
+pub fn is_clean(opt: &MemOpt, a: &[Region], order: &mut Vec<(i64, u32)>) -> bool {
+    if a.iter().any(|r| r.qe <= r.qb || r.score < 0) || a.windows(2).any(|w| rank(&w[0]) >= rank(&w[1])) {
+        return false;
+    }
+    let gap = opt.max_chain_gap as i64;
+    order.clear();
+    order.extend(a.iter().enumerate().map(|(i, r)| (r.re, i as u32)));
+    order.sort_unstable();
+    for (i, &(re, at)) in order.iter().enumerate() {
+        let p = &a[at as usize];
+        for &(_, before) in order[..i].iter().rev() {
+            let q = &a[before as usize];
+            if !meets(gap, q, p) {
+                if q.re == re {
+                    return false; // 次序不定，不去细究
+                }
+                break;
+            }
+            if redundant(opt, q, p) || q.re == re && redundant(opt, p, q) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 往干净的列表里加一个区域并去重，结果仍是干净的。碰到并列，不能确定 `dedup` 会怎么做时返回 false，什么也不改
+pub fn insert_clean(opt: &MemOpt, a: &mut Vec<Region>, b: &Region) -> bool {
+    if b.qe <= b.qb || b.score < 0 {
+        return false;
+    }
+    let gap = opt.max_chain_gap as i64;
+    // dedup 从 b 往前依次看终点更靠前的，碰到得分更高的重复者就放弃 b；否则轮到终点更靠后的依次来看 b，
+    // 得分不低于 b 的把 b 去掉。在此以前碰到的重复者都被 b 去掉
+    let (mut stop_before, mut stop_after) = (i64::MIN, i64::MAX);
+    let mut any = false;
+    for r in a.iter() {
+        if r.re == b.re || rank(r) == rank(b) {
+            return false;
+        }
+        if r.re < b.re {
+            if meets(gap, r, b) && redundant(opt, r, b) {
+                any = true;
+                if b.score < r.score {
+                    stop_before = stop_before.max(r.re);
+                }
+            }
+        } else if meets(gap, b, r) && redundant(opt, b, r) {
+            any = true;
+            if r.score >= b.score {
+                stop_after = stop_after.min(r.re);
+            }
+        }
+    }
+    let dropped = stop_before > i64::MIN;
+    if any {
+        // 与停下的那一个终点相同的，先后不定
+        let same = |re: i64| a.iter().filter(|r| r.re == re).count() > 1;
+        if dropped && same(stop_before) || !dropped && stop_after < i64::MAX && same(stop_after) {
+            return false;
+        }
+        a.retain(|r| {
+            if r.re < b.re {
+                !(r.re > stop_before && meets(gap, r, b) && redundant(opt, r, b))
+            } else {
+                dropped || !(r.re < stop_after && meets(gap, b, r) && redundant(opt, b, r))
+            }
+        });
+    }
+    if !dropped && stop_after == i64::MAX {
+        let at = a.partition_point(|r| rank(r) < rank(b));
+        a.insert(at, *b);
+    }
+    true
 }
 
 /// 两个区间是否有足够大的重叠

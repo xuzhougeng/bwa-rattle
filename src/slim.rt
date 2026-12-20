@@ -1,0 +1,190 @@
+//! 窄带延伸：多数延伸离对角线很近，只算对角线左 15 格到右 16 格，每行一个 32 道的向量。
+//!
+//! 结果与完整计算相同，靠边算边验证；验证不了就返回 None，由调用者完整地算。理由：
+//!   - 走到带外的路径至少开了一个 16 格的空位，到第 r 行时得分不超过
+//!     bound(r) = h0 + min(r, 查询长) * 最高分 - 这个空位的罚分。
+//!     某行带内最高分严格大于 bound(r)，这行的最高分和位置就不受带外影响；
+//!     不大于时，只要 bound(r) 不超过已有的最高分、这行又不会触发 z-drop，这行也不影响结果。
+//!   - 最后一列同理，最终的 gscore 要严格大于 bound。
+//!   - C 每行只算到上一行最后一个非零格往右两格。非零格往右扩得比这快时两者可能不同，也放弃。
+//!   - 越过查询末尾的行只会越来越低，低到不能改变结果时就停。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+use crate::wide::{Answer, Costs};
+
+type V = Simd<u8, 32>;
+
+/// 带往对角线右边伸出的格数，也是 C 的带宽至少要有的格数
+pub const REACH: i32 = 16;
+/// 查询两端要补的长度和补的编码
+pub const MARGIN: usize = 48;
+pub const PADDING: u8 = 15;
+
+/// 行首之前的格子不算
+const INSIDE: [u8; 48] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+#[inline(always)]
+fn higher(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// `codes` 是两端各补了 MARGIN 个 PADDING 的查询。`best` 是打分矩阵的最高分，`bias` 使所有得分非负；
+/// 要求 h0 + 查询长 * best + bias 不超过 255，各罚分不超过 255，带宽不小于 REACH。
+pub fn extend(codes: &[u8], target: &[u8], mat: &[i8], costs: Costs, best: i32, bias: i32, h0: i32) -> Option<Answer> {
+    let qlen = (codes.len() - 2 * MARGIN) as i32;
+    let q = unsafe { codes.as_ptr().add(MARGIN - 15) };
+    let zero = V::splat(0);
+    let pad = V::splat(PADDING);
+    let offset = V::splat(bias as u8);
+    let oe_del = V::splat(costs.oe_del as u8);
+    let e_del = V::splat(costs.e_del as u8);
+    let oe_ins = V::splat(costs.oe_ins as u8);
+    let decay = |n: i32| V::splat(if costs.e_ins * n > 255 { 255 } else { (costs.e_ins * n) as u8 });
+    let (by1, by2, by4, by8, by16) = (decay(1), decay(2), decay(4), decay(8), decay(16));
+
+    // 五种参考碱基各一行：与每种查询编码的得分加 bias
+    let mut rows = [0u8; 80];
+    let mut t = 0usize;
+    while t < 5 {
+        let mut c = 0usize;
+        while c < 8 {
+            rows[t * 16 + c] = (mat[t * 5 + c] as i32 + bias) as u8;
+            c += 1;
+        }
+        t += 1;
+    }
+
+    // 第 k 道是第 i - 15 + k 列。第 14 道在第 0 行是第 -1 列，即开头就缺失
+    let mut first = [0u8; 32];
+    first[15] = h0 as u8;
+    let mut k = 16usize;
+    while k < 32 {
+        let left = h0 - costs.oe_ins - costs.e_ins * (k as i32 - 16);
+        if left > 0 && (k as i32 - 16) < qlen {
+            first[k] = left as u8;
+        }
+        k += 1;
+    }
+    let mut h = V::from_array(first);
+    let mut last = 63 - (h.simd_ne(zero).to_bitmask() | 1).leading_zeros() as i32;
+    let mut first = [0u8; 32];
+    first[14] = higher(h0 - costs.oe_del, 0) as u8;
+    let mut e = V::from_array(first);
+
+    let gap_del = costs.oe_del + costs.e_del * (REACH - 1);
+    let gap_ins = costs.oe_ins + costs.e_ins * (REACH - 1);
+    let outside = if gap_del < gap_ins { gap_del } else { gap_ins };
+    let top = h0 + qlen * best;
+
+    let (mut max, mut max_i, mut max_j, mut max_ie, mut gscore, mut max_off) =
+        (h0, -1i32, -1i32, -1i32, -1i32, 0i32);
+    let mut i = 0i32;
+    while i < target.len() as i32 {
+        // 再往下的格子都不能改变结果
+        if i >= qlen {
+            let rest = top - (costs.oe_del + costs.e_del * (i - qlen));
+            if rest < gscore && rest <= max {
+                break;
+            }
+            if i >= qlen + 15 {
+                return None;
+            }
+        }
+        let m = unsafe {
+            let base = *target.as_ptr().add(i as usize) as usize;
+            let row = (rows.as_ptr().add(base * 16) as *const u8x16).read_unaligned();
+            let at = q.add(i as usize);
+            let query = (at as *const V).read_unaligned();
+            let low = row.swizzle_dyn((at as *const u8x16).read_unaligned());
+            let high = row.swizzle_dyn((at.add(16) as *const u8x16).read_unaligned());
+            let s: V = simd_swizzle!(low, high, [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+            ]);
+            (h.simd_eq(zero) | query.simd_eq(pad)).select(zero, (h + s).saturating_sub(offset))
+        };
+        let x = m.saturating_sub(oe_ins);
+        let x = x.simd_max(simd_swizzle!(x, zero, [
+            32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+        ]).saturating_sub(by1));
+        let x = x.simd_max(simd_swizzle!(x, zero, [
+            32, 32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+            14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
+        ]).saturating_sub(by2));
+        let x = x.simd_max(simd_swizzle!(x, zero, [
+            32, 32, 32, 32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+            12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
+        ]).saturating_sub(by4));
+        let x = x.simd_max(simd_swizzle!(x, zero, [
+            32, 32, 32, 32, 32, 32, 32, 32, 0, 1, 2, 3, 4, 5, 6, 7,
+            8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+        ]).saturating_sub(by8));
+        let x = x.simd_max(simd_swizzle!(x, zero, [
+            32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        ]).saturating_sub(by16));
+        let f = simd_swizzle!(x, zero, [
+            32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+        ]);
+        h = m.simd_max(e).simd_max(f);
+        let below = e.saturating_sub(e_del).simd_max(m.saturating_sub(oe_del));
+        e = simd_swizzle!(below, zero, [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+        ]);
+
+        let skipped = if i < 15 { i as usize + 1 } else { 16 };
+        let real = h & unsafe { (INSIDE.as_ptr().add(skipped) as *const V).read_unaligned() };
+        let m = real.reduce_max() as i32;
+        let frontier = 63 - (h.simd_ne(zero).to_bitmask() | 1).leading_zeros() as i32;
+        if frontier > last + 1 {
+            return None;
+        }
+        last = frontier;
+
+        let bound = h0 + (if i + 1 < qlen { i + 1 } else { qlen }) * best - outside;
+        if m <= bound && (bound > max || (costs.zdrop > 0 && max - m > costs.zdrop)) {
+            return None;
+        }
+        let end = qlen - 1 - i + 15; // 最后一列在第几道
+        if end < 32 {
+            let h1 = h.to_array()[end as usize] as i32;
+            if gscore <= h1 {
+                max_ie = i;
+                gscore = h1;
+            }
+        }
+        if m == 0 {
+            break;
+        }
+        if m > max {
+            let lane = 63 - real.simd_eq(V::splat(m as u8)).to_bitmask().leading_zeros() as i32;
+            max = m;
+            max_i = i;
+            max_j = i - 15 + lane;
+            let off = if lane > 15 { lane - 15 } else { 15 - lane };
+            max_off = higher(max_off, off);
+        } else if costs.zdrop > 0 && max - m > costs.zdrop {
+            let lane = 63 - real.simd_eq(V::splat(m as u8)).to_bitmask().leading_zeros() as i32;
+            let (di, dj) = (i - max_i, i - 15 + lane - max_j);
+            let lost = if di > dj { (di - dj) * costs.e_del } else { (dj - di) * costs.e_ins };
+            if max - m - lost > costs.zdrop {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if gscore <= 0 || gscore <= top - outside {
+        return None;
+    }
+    Some([max, max_j + 1, max_i + 1, max_ie + 1, gscore, max_off])
+}

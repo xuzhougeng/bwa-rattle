@@ -4,6 +4,8 @@
 /data/
 # 构建产物
 /build/
+# build_ref_bwa_mem3.sh 装的编译工具链
+/toolchain/
 # 标准答案（可由 make_golden.sh 重新生成；校验和在 tests/manifests/ 里）
 /golden/
 # compare / bench / selftest 的中间输出

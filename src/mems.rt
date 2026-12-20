@@ -1,0 +1,567 @@
+//! 种子搜索的快速版：找出的区间与 bwt_smem1、bwt_seed_strategy1 相同（次序不同，之后反正要排序）。
+//!
+//! bwt_smem1 从一点向右延伸，把沿途每个不同大小的区间都记下来，再一起向左延伸。这里改用
+//! Gagie 的办法，只找不短于 min_len 的极大匹配（对照 `Finder::step` 里的 Go）：
+//!   1. 以 x 为起点的匹配至少要盖住 [x, x+min_len)，先从它的右端往左找；中途失配，x 就跳到失配处之后；
+//!   2. 到了 x，再向右延伸到底，得到一个极大匹配 [x, e)；
+//!   3. 从 e 往左延伸，延伸不动的地方就是下一个极大匹配的起点。
+//! 极大匹配由定义唯一确定，所以找法不影响结果。另有两处省去逐个碱基的查询：
+//!   - 最初 k 个碱基的区间查表；
+//!   - 参考里只剩一处匹配时，求出它的坐标，余下的直接与参考序列比较；
+//!   - 第三轮里只剩一处、又在第一轮的这种匹配之内的，坐标由后者推出。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查；`as` 只能用在值不变的转换上。
+
+use std::mem::MaybeUninit;
+
+use crate::bases::common;
+use crate::rank::Rank;
+
+/// bwtintv_t。x 是两条链上的起点和大小，info 是查询上的起止（起点<<32 | 终点）。
+/// 放进结果时 x[1] 为 LOCATED 的，x[0] 已经是坐标而不是后缀数组的行号。
+#[derive(Clone, Copy, Drop)]
+pub struct Intv {
+    pub x: [u64; 3],
+    pub info: u64,
+}
+
+impl Intv {
+    #[inline(always)]
+    pub fn qbeg(&self) -> i32 {
+        (self.info >> 32) as i32
+    }
+
+    #[inline(always)]
+    pub fn qend(&self) -> i32 {
+        (self.info & 0x7fffffff) as i32
+    }
+}
+
+pub const LOCATED: u64 = u64::MAX;
+
+/// 长为 k 的每种序列的区间；下标是 2-bit 编码，首个碱基在最高位
+#[derive(Drop)]
+pub struct Kmers {
+    pub k: usize,
+    pub table: Vec<[u64; 3]>,
+}
+
+/// 表里的一项：区间，同 bwt_extend 的 x
+pub type Entry = [u64; 3];
+
+/// 单个碱基的表
+pub fn singles(rank: &Rank) -> Vec<Entry> {
+    let l2 = &rank.l2;
+    let mut table = Vec::with_capacity(4);
+    let mut c = 0;
+    while c < 4 {
+        table.push([l2[c] + 1, l2[3 - c] + 1, l2[c + 1] - l2[c]]);
+        c += 1;
+    }
+    table
+}
+
+/// 把表的一段 `from` 加长一个碱基，写进 `to`（四倍长）。各段互不相干，可以分头做
+pub fn lengthen(rank: &Rank, from: &[Entry], to: &mut [MaybeUninit<Entry>]) {
+    let mut i = 0;
+    while i < from.len() {
+        let x = from[i];
+        let all = if x[2] == 0 { [[0; 3]; 4] } else { rank.extend_all([x[1], x[0], x[2]]) };
+        let mut c = 0;
+        while c < 4 {
+            let r = all[3 - c];
+            to[i * 4 + c].write(if r[2] == 0 { [0; 3] } else { [r[1], r[0], r[2]] });
+            c += 1;
+        }
+        i += 1;
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Finder<'a> {
+    pub rank: &'a Rank,
+    pub kmers: &'a Kmers,
+    pub sa: &'a [u64],
+    pub sa_shift: u32,
+    /// 2-bit 参考序列（正链）和它的长度
+    pub pac: &'a [u8],
+    pub l_pac: u64,
+}
+
+#[inline(always)]
+fn at(q: &[u8], i: usize) -> usize {
+    unsafe { *q.as_ptr().add(i) as usize }
+}
+
+/// 搜索的参数，对应 mem_collect_intv 里用到的选项
+#[derive(Clone, Copy, Drop)]
+pub struct Rounds {
+    /// 种子的最短长度，不小于起始表的 k
+    pub min_len: usize,
+    /// 第二轮：不短于 split_len、出现不超过 split_width 次的极大匹配，从中间再找一次
+    pub split_len: i32,
+    pub split_width: u64,
+    /// 第三轮：出现次数少于它就停；0 表示不做
+    pub max_occ: u64,
+}
+
+/// 一条 read 的搜索进行到哪里。每一步都停在要读内存的地方，`wants` 是要读的地址。
+#[derive(Clone, Copy, Drop)]
+struct Lane {
+    /// 哪条 read
+    id: usize,
+    state: State,
+    /// 向左延伸完之后做什么
+    then: Then,
+    wants: (*const u8, *const u8),
+    /// 当前匹配 [b, e) 和它的区间
+    b: usize,
+    e: usize,
+    x: [u64; 3],
+    /// 向左延伸的右端和界限
+    end: usize,
+    limit: usize,
+    /// 当前极大匹配的起点，起点的上限，出现次数的下限
+    from: usize,
+    last: usize,
+    min_occ: u64,
+    /// 第二轮看到第几个、共几个；第一轮时 n_first 为 usize::MAX
+    next: usize,
+    n_first: usize,
+    /// 查坐标时走了几步
+    steps: u64,
+}
+
+/// 停下来等什么
+#[derive(Clone, Copy, Drop)]
+enum State {
+    /// 起始表，向左延伸用
+    Table,
+    /// 向左延伸一步
+    Left,
+    /// 向右延伸一步
+    Right,
+    /// 查坐标：往前走一步，或读后缀数组
+    Walk,
+    Sample,
+    /// 与参考序列比较
+    Compare,
+    /// 第三轮：起始表，向右延伸一步
+    ScanTable,
+    Scan,
+    Done,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Then {
+    /// 定出了能不能盖住最短长度
+    Cover,
+    /// 定出了下一个起点
+    Next,
+}
+
+/// 下一步做什么；这些都不用等内存
+#[derive(Clone, Copy, Drop)]
+enum Go {
+    /// 从 [.., end) 的右端开始向左
+    Start,
+    /// 同上，但不用起始表
+    Plain,
+    More,
+    LeftDone,
+    /// 从 from 起找下一个极大匹配
+    From,
+    Forward,
+    Found,
+    Reseed,
+    ScanFrom,
+    ScanPlain,
+    ScanMore,
+    ScanCheck,
+}
+
+/// 同时推进的 read 数
+const LANES: usize = 32;
+
+impl<'a> Finder<'a> {
+    #[inline(always)]
+    fn single(&self, c: usize) -> [u64; 3] {
+        let l2 = self.rank.l2.as_ptr();
+        unsafe { [*l2.add(c) + 1, *l2.add(3 - c) + 1, *l2.add(c + 1) - *l2.add(c)] }
+    }
+
+    /// q[from, from+k) 在表里的位置；有 N 时没有
+    #[inline(always)]
+    fn entry(&self, q: &[u8], from: usize) -> Option<*const [u64; 3]> {
+        let (mut code, mut bad) = (0usize, 0usize);
+        let mut i = from;
+        while i < from + self.kmers.k {
+            let c = at(q, i);
+            code = code << 2 | c & 3;
+            bad |= c;
+            i += 1;
+        }
+        if bad > 3 { None } else { Some(unsafe { self.kmers.table.as_ptr().add(code) }) }
+    }
+
+    /// 查坐标的下一步要读哪里
+    #[inline(always)]
+    fn walk(&self, lane: &mut Lane) {
+        let k = lane.x[0];
+        if k & ((1u64 << self.sa_shift) - 1) == 0 {
+            lane.state = State::Sample;
+            let p = unsafe { self.sa.as_ptr().add((k >> self.sa_shift) as usize) as *const u8 };
+            lane.wants = (p, p);
+        } else {
+            lane.state = State::Walk;
+            let p = self.rank.needs_back(k);
+            lane.wants = (p, p);
+        }
+    }
+
+    /// 用已经读进缓存的数据推进一条 read，直到下次要读内存
+    #[inline(always)]
+    fn step(&self, r: &Rounds, q: &[u8], lane: &mut Lane, out: &mut Vec<Intv>) {
+        let k = self.kmers.k;
+        let mut go = match lane.state {
+            State::Table => {
+                let x = unsafe { *(lane.wants.0 as *const [u64; 3]) };
+                if x[2] >= lane.min_occ {
+                    lane.x = x;
+                    lane.b = lane.end - k;
+                    Go::More
+                } else {
+                    Go::Plain
+                }
+            }
+            State::Left => {
+                let longer = self.rank.extend(lane.x, at(q, lane.b - 1));
+                if longer[2] < lane.min_occ {
+                    Go::LeftDone
+                } else {
+                    lane.x = longer;
+                    lane.b -= 1;
+                    Go::More
+                }
+            }
+            State::Right => {
+                let x = lane.x;
+                let [x1, x0, size] = self.rank.extend([x[1], x[0], x[2]], 3 - at(q, lane.e));
+                if size < lane.min_occ {
+                    Go::Found
+                } else {
+                    lane.x = [x0, x1, size];
+                    lane.e += 1;
+                    Go::Forward
+                }
+            }
+            State::Walk => {
+                lane.x[0] = self.rank.back(lane.x[0]);
+                lane.steps += 1;
+                self.walk(lane);
+                return;
+            }
+            State::Sample => {
+                let pos = lane.steps.wrapping_add(unsafe { *(lane.wants.0 as *const u64) });
+                lane.x = [pos, LOCATED, 1];
+                let p = pos + (lane.e - lane.from) as u64;
+                let p = if p < self.l_pac { p } else if p < 2 * self.l_pac { 2 * self.l_pac - 1 - p } else { 0 };
+                let p = unsafe { self.pac.as_ptr().add((p >> 2) as usize) };
+                lane.wants = (p, p);
+                lane.state = State::Compare;
+                return;
+            }
+            State::Compare => {
+                lane.e += common(self.pac, self.l_pac, lane.x[0] + (lane.e - lane.from) as u64, q, lane.e);
+                Go::Found
+            }
+            State::ScanTable => {
+                let x = unsafe { *(lane.wants.0 as *const [u64; 3]) };
+                if x[2] > 0 {
+                    lane.x = x;
+                    lane.e = lane.b + k;
+                    Go::ScanMore
+                } else {
+                    Go::ScanPlain
+                }
+            }
+            State::Scan => {
+                let x = lane.x;
+                let [x1, x0, size] = self.rank.extend([x[1], x[0], x[2]], 3 - at(q, lane.e));
+                lane.x = [x0, x1, size];
+                lane.e += 1;
+                Go::ScanCheck
+            }
+            State::Done => return,
+        };
+        loop {
+            go = match go {
+                Go::Start => {
+                    if lane.end - lane.limit >= k {
+                        if let Some(p) = self.entry(q, lane.end - k) {
+                            lane.wants = (p as *const u8, p as *const u8);
+                            lane.state = State::Table;
+                            return;
+                        }
+                    }
+                    Go::Plain
+                }
+                Go::Plain => {
+                    let c = at(q, lane.end - 1);
+                    if c > 3 {
+                        lane.b = lane.end;
+                        Go::LeftDone
+                    } else {
+                        lane.x = self.single(c);
+                        lane.b = lane.end - 1;
+                        Go::More
+                    }
+                }
+                Go::More => {
+                    if lane.b > lane.limit && at(q, lane.b - 1) <= 3 {
+                        lane.wants = self.rank.needs(lane.x[0], lane.x[2]);
+                        lane.state = State::Left;
+                        return;
+                    }
+                    Go::LeftDone
+                }
+                Go::LeftDone => match lane.then {
+                    Then::Cover if lane.b <= lane.from => {
+                        lane.e = lane.end;
+                        Go::Forward
+                    }
+                    _ => {
+                        lane.from = lane.b;
+                        Go::From
+                    }
+                },
+                Go::From => {
+                    // 以 from 为起点的匹配至少要盖住 min_len 个碱基，从它的右端往左找
+                    if lane.from <= lane.last && lane.from + r.min_len <= q.len() {
+                        lane.end = lane.from + r.min_len;
+                        lane.limit = lane.from;
+                        lane.then = Then::Cover;
+                        Go::Start
+                    } else {
+                        Go::Reseed
+                    }
+                }
+                Go::Forward => {
+                    if lane.x[2] == 1 {
+                        lane.steps = 0;
+                        self.walk(lane);
+                        return;
+                    }
+                    if lane.e < q.len() {
+                        if at(q, lane.e) <= 3 {
+                            lane.wants = self.rank.needs(lane.x[1], lane.x[2]);
+                            lane.state = State::Right;
+                            return;
+                        }
+                    }
+                    Go::Found
+                }
+                Go::Found => {
+                    out.push(Intv { x: lane.x, info: (lane.from as u64) << 32 | lane.e as u64 });
+                    if lane.e == q.len() {
+                        Go::Reseed
+                    } else {
+                        lane.end = lane.e + 1;
+                        lane.limit = lane.from + 1;
+                        lane.then = Then::Next;
+                        Go::Start
+                    }
+                }
+                Go::Reseed => {
+                    if lane.n_first == usize::MAX {
+                        lane.n_first = out.len();
+                        lane.next = 0;
+                    }
+                    let mut chosen = false;
+                    while lane.next < lane.n_first && !chosen {
+                        let p = out[lane.next];
+                        lane.next += 1;
+                        if p.qend() - p.qbeg() >= r.split_len && p.x[2] <= r.split_width {
+                            // 盖住中点、出现得更多的极大匹配；先找其中最靠左的起点
+                            let mid = ((p.qbeg() + p.qend()) >> 1) as usize;
+                            lane.last = mid;
+                            lane.min_occ = p.x[2] + 1;
+                            lane.end = mid + 1;
+                            lane.limit = 0;
+                            lane.then = Then::Next;
+                            chosen = true;
+                        }
+                    }
+                    if chosen {
+                        Go::Start
+                    } else if r.max_occ > 0 {
+                        lane.e = 0;
+                        lane.next = 0;
+                        Go::ScanFrom
+                    } else {
+                        lane.state = State::Done;
+                        return;
+                    }
+                }
+                Go::ScanFrom => {
+                    lane.b = lane.e;
+                    while lane.b < q.len() && at(q, lane.b) > 3 {
+                        lane.b += 1;
+                    }
+                    if lane.b + r.min_len >= q.len() {
+                        // 剩下的不够长，不会再有种子
+                        lane.state = State::Done;
+                        return;
+                    }
+                    match self.entry(q, lane.b) {
+                        Some(p) => {
+                            lane.wants = (p as *const u8, p as *const u8);
+                            lane.state = State::ScanTable;
+                            return;
+                        }
+                        None => Go::ScanPlain,
+                    }
+                }
+                Go::ScanPlain => {
+                    lane.x = self.single(at(q, lane.b));
+                    lane.e = lane.b + 1;
+                    Go::ScanMore
+                }
+                Go::ScanMore => {
+                    if lane.e >= q.len() {
+                        lane.state = State::Done;
+                        return;
+                    }
+                    if lane.x[2] == 1 && r.max_occ > 1 && lane.e - lane.b <= r.min_len {
+                        // 第一轮的匹配按起点和终点都递增；找第一个终点够远的
+                        let end = lane.b + r.min_len + 1;
+                        while lane.next < lane.n_first && (out[lane.next].qend() as usize) < end {
+                            lane.next += 1;
+                        }
+                        if lane.next < lane.n_first {
+                            let p = out[lane.next];
+                            let from = p.qbeg() as usize;
+                            if from <= lane.b && p.x[1] == LOCATED {
+                                let x = [p.x[0] + (lane.b - from) as u64, LOCATED, 1];
+                                out.push(Intv { x, info: (lane.b as u64) << 32 | end as u64 });
+                                lane.e = end;
+                                go = Go::ScanFrom;
+                                continue;
+                            }
+                        }
+                    }
+                    if at(q, lane.e) > 3 {
+                        lane.e += 1;
+                        Go::ScanFrom
+                    } else if lane.x[2] > 0 {
+                        lane.wants = self.rank.needs(lane.x[1], lane.x[2]);
+                        lane.state = State::Scan;
+                        return;
+                    } else {
+                        lane.e += 1;
+                        Go::ScanCheck
+                    }
+                }
+                Go::ScanCheck => {
+                    if lane.x[2] < r.max_occ && lane.e - lane.b > r.min_len {
+                        if lane.x[2] > 0 {
+                            out.push(Intv { x: [lane.x[0], 0, lane.x[2]], info: (lane.b as u64) << 32 | lane.e as u64 });
+                        }
+                        Go::ScanFrom
+                    } else {
+                        Go::ScanMore
+                    }
+                }
+            };
+        }
+    }
+
+    /// 对每条 read 做 mem_collect_intv 的三轮搜索，结果（未排序）加到 `out` 的对应项里。
+    ///
+    /// 几乎每一步都要等内存，所以同时推进多条：先用一个很短的循环把各条要读的地方都碰一下，
+    /// 让等待重叠，再逐条往下算。返回值没有意义，只是免得编译器去掉那些读。
+    pub fn collect(&self, r: &Rounds, reads: &[&[u8]], out: &mut [Vec<Intv>]) -> u64 {
+        let nowhere = self.kmers.table.as_ptr() as *const u8;
+        let idle = Lane {
+            id: 0,
+            state: State::Done,
+            then: Then::Next,
+            wants: (nowhere, nowhere),
+            b: 0,
+            e: 0,
+            x: [0; 3],
+            end: 0,
+            limit: 0,
+            from: 0,
+            last: 0,
+            min_occ: 1,
+            next: 0,
+            n_first: usize::MAX,
+            steps: 0,
+        };
+        let mut lanes = [idle; LANES];
+        let (mut active, mut next) = (0usize, 0usize);
+        let mut sink = 0u64;
+        while active < LANES && next < reads.len() {
+            lanes[active] = self.first(r, reads, next, idle);
+            active += 1;
+            next += 1;
+        }
+        while active > 0 {
+            let mut i = 0;
+            while i < active {
+                let (p, q) = lanes[i].wants;
+                sink = sink.wrapping_add(unsafe { *p as u64 }).wrapping_add(unsafe { *q as u64 });
+                i += 1;
+            }
+            let mut i = 0;
+            while i < active {
+                let lane = &mut lanes[i];
+                let id = lane.id;
+                self.step(r, reads[id], lane, &mut out[id]);
+                if let State::Done = lane.state {
+                    if next < reads.len() {
+                        lanes[i] = self.first(r, reads, next, idle);
+                        next += 1;
+                    } else {
+                        active -= 1;
+                        lanes[i] = lanes[active];
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        sink
+    }
+
+    /// 一条 read 的起始状态。短于 min_len 的不会有种子，留在 Done，下一步就会换掉
+    #[inline(always)]
+    fn first(&self, r: &Rounds, reads: &[&[u8]], id: usize, idle: Lane) -> Lane {
+        let q = reads[id];
+        let mut lane = idle;
+        lane.id = id;
+        lane.last = q.len();
+        if q.len() >= r.min_len {
+            // 借用“表里没有”的分支开始第一次向左延伸
+            lane.end = r.min_len;
+            lane.then = Then::Cover;
+            lane.state = State::Table;
+            lane.min_occ = 1;
+            if let Some(p) = self.entry(q, lane.end - self.kmers.k) {
+                lane.wants = (p as *const u8, p as *const u8);
+            } else {
+                lane.wants = (self.empty(), self.empty());
+            }
+        }
+        lane
+    }
+
+    /// 一个大小为 0 的表项
+    #[inline(always)]
+    fn empty(&self) -> *const u8 {
+        NOTHING.as_ptr() as *const u8
+    }
+}
+
+static NOTHING: [u64; 3] = [0; 3];
