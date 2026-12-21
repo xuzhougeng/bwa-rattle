@@ -27,7 +27,14 @@ pub struct RefSeq {
     pub l_pac: i64,
     pub contigs: Vec<Contig>,
     pub pac: Vec<u8>,
+    /// 每 2^REGION 个碱基一项：这一段的起点在哪个 contig
+    regions: Vec<u32>,
 }
+
+/// `RefSeq::regions` 每项管的碱基数的对数
+const REGION: u32 = 16;
+/// 从分段的起点往后最多逐个看这么多个 contig，再多就二分
+const NEAR: usize = 4;
 
 /// fscanf 式地读空白分隔的文本
 struct Scanner<'a> {
@@ -108,7 +115,8 @@ impl RefSeq {
             scan.word();
         }
 
-        let mut refseq = RefSeq { l_pac, contigs, pac: Vec::new() };
+        let mut refseq = RefSeq { l_pac, contigs, pac: Vec::new(), regions: Vec::new() };
+        refseq.regions = (0..=(l_pac.max(0) >> REGION)).map(|k| refseq.search(k << REGION) as u32).collect();
         refseq.load_alt(&format!("{prefix}.alt"));
 
         let path = format!("{prefix}.pac");
@@ -163,8 +171,28 @@ impl RefSeq {
         if pos >= self.l_pac { ((self.l_pac << 1) - 1 - pos, true) } else { (pos, false) }
     }
 
-    /// bns_pos2rid：正链坐标所在的 contig
+    /// bns_pos2rid：正链坐标所在的 contig，即 offset 不超过 pos 的最后一个。先查分段表，从那里往后找
     pub fn pos2rid(&self, pos: i64) -> i32 {
+        if pos >= self.l_pac {
+            return -1;
+        }
+        if pos >= 0 {
+            if let Some(&from) = self.regions.get((pos >> REGION) as usize) {
+                let (n, mut i) = (self.contigs.len(), from as usize);
+                let stop = (i + NEAR).min(n);
+                while i + 1 < stop && self.contigs[i + 1].offset <= pos {
+                    i += 1;
+                }
+                if i + 1 >= n || self.contigs[i + 1].offset > pos {
+                    return i as i32;
+                }
+            }
+        }
+        self.search(pos)
+    }
+
+    /// 同上，二分查找
+    fn search(&self, pos: i64) -> i32 {
         if pos >= self.l_pac {
             return -1;
         }

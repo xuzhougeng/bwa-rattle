@@ -123,24 +123,20 @@ fn narrow(x: [I; 2]) -> V {
 
 /// 算一行的第 from 到第 to 格（含）。first、last、mj 都是列号加一；first 没有时是 255，另两个是 0
 #[inline(always)]
-unsafe fn row<const WITH_N: bool, const STALE: bool, const HOPE: bool>(
+unsafe fn row<const WITH_N: bool, const STALE: bool, const HOPE: bool, const SAME: bool>(
     p: Rows, k: Steps, from: usize, to: usize, ends: V, tv: V, h1: V, rest: V,
 ) -> Found {
     let zero = k.zero;
     let (mut h1, mut f, mut m, mut mj, mut hope, mut rest) = (h1, zero, zero, zero, zero, rest);
     let (mut first, mut last) = (k.none, zero);
-    // 无符号数异或 0x80 以后按有符号比较。next 是列号加一
-    let flip = V::splat(0x80);
-    let signed = |v: V| (v ^ flip).cast::<i8>();
-    let (end1, end2) = (signed(ends + k.one), signed(ends + k.one + k.one));
+    // next 是列号加一：j < end 就是 next 不超过 end，j <= end 就是 next 不超过 end + 1
+    let ends2 = ends + k.one;
     let mut next = V::splat(from as u8 + 1);
-    let mut nx = signed(next);
-    let one = Simd::<i8, 32>::splat(1);
     let mut j = from;
     while j <= to {
         // beg 左边的格子存的都是 0（见 extend），算出来也都是 0，不用另外截
-        let lt_end = bits(end1.simd_gt(nx));
-        let le_end = end2.simd_gt(nx);
+        let lt_end = bits(next.saturating_sub(ends).simd_eq(zero));
+        let le_end = next.saturating_sub(ends2).simd_eq(zero);
         let (hj, ej) = unsafe { (p.h.add(j * LANES), p.e.add(j * LANES)) };
         let qj = unsafe { (p.q.add(j * LANES) as *const V).read_unaligned() };
         let mut s = bits(qj.simd_eq(tv)) & k.matched;
@@ -155,19 +151,25 @@ unsafe fn row<const WITH_N: bool, const STALE: bool, const HOPE: bool>(
         // 更右的 E 总是 0；H 也是，除非第一行的初值还在。
         // h1 是上一格的 hb：end 以右是 0，第 beg 格是这一行第 -1 列的初值（beg 为 0 时；否则 0）
         let new_h = if STALE { le_end.select(h1, old_h) } else { h1 };
-        let new_e = old_e.saturating_sub(k.e_del).simd_max(big_m.saturating_sub(k.oe_del)) & lt_end;
+        let open_del = big_m.saturating_sub(k.oe_del);
+        let new_e = old_e.saturating_sub(k.e_del).simd_max(open_del) & lt_end;
         unsafe {
             (hj as *mut V).write_unaligned(new_h);
             (ej as *mut V).write_unaligned(new_e);
         }
         // end 以右的 f 只影响 end 以右的格子，那里的 hb 都截成 0
-        f = f.saturating_sub(k.e_ins).simd_max(big_m.saturating_sub(k.oe_ins));
+        // 两个方向的罚分相同时（默认如此）少算一次，也少占两个寄存器
+        f = if SAME {
+            f.saturating_sub(k.e_del).simd_max(open_del)
+        } else {
+            f.saturating_sub(k.e_ins).simd_max(big_m.saturating_sub(k.oe_ins))
+        };
         let hb = hh & lt_end;
         h1 = hb;
         // 带外的 hb 是 0，m 已经大于 0 时不会更新 mj；m 还是 0 时记下的，后面带内的格子会改掉，或者这一道就停了
-        let up = bits(hb.simd_max(m).simd_eq(hb));
-        mj = mj.simd_max(next & up);
         m = m.simd_max(hb);
+        let up = bits(m.simd_eq(hb));
+        mj = mj.simd_max(next & up);
         // 下一行的 beg 和 end：[beg, end] 里第一个和最后一个非零格。第一个落在 end 上时，C 的 beg 也是 end
         let mut empty = bits((new_h | new_e).simd_eq(zero));
         if STALE {
@@ -180,7 +182,6 @@ unsafe fn row<const WITH_N: bool, const STALE: bool, const HOPE: bool>(
             rest = rest.saturating_sub(k.step);
         }
         next = next + k.one;
-        nx = nx + one;
         j += 1;
     }
     Found { h1, m, mj, first, last, hope }
@@ -210,6 +211,9 @@ macro_rules! both {
 fn pick(m: [B; 2], x: [I; 2], y: [I; 2]) -> [I; 2] {
     [m[0].select(x[0], y[0]), m[1].select(x[1], y[1])]
 }
+
+/// 目标每次转置这么多行
+const CHUNK: usize = 32;
 
 /// 算 `asks` 里的各次延伸（不超过 LANES 次），结果依次放进 `out`。
 /// 要求 `suits(a, b, costs)`，每次都 `fits`，带宽不小于 0。
@@ -249,23 +253,21 @@ pub fn extend(space: &mut Space, seqs: &[u8], asks: &[Ask], a: i32, b: i32, cost
     h.resize(width * LANES, 0);
     e.clear();
     e.resize(width * LANES, 0);
-    let mut with_n = false;
+    // 编码都不超过 4，或起来大于 3 就是有 N
+    let mut codes = 0u8;
+    let (qp, tp, src) = (q.as_mut_ptr(), t.as_mut_ptr(), seqs.as_ptr());
+    assert!(asks[..n].iter().all(|s| s.query + s.qlen as usize <= seqs.len() && s.target + s.tlen as usize <= seqs.len()));
     l = 0;
     while l < n {
         let s = asks[l];
         let mut j = 0usize;
         while j < s.qlen as usize {
-            let c = seqs[s.query + j];
-            with_n |= c > 3;
-            q[j * LANES + l] = c;
+            unsafe {
+                let c = *src.add(s.query + j);
+                codes |= c;
+                *qp.add(j * LANES + l) = c;
+            }
             j += 1;
-        }
-        let mut i = 0usize;
-        while i < lasts[l] as usize {
-            let c = seqs[s.target + i];
-            with_n |= c > 3;
-            t[i * LANES + l] = c;
-            i += 1;
         }
         // 第一行：开头就插入
         h[l] = s.h0 as u8;
@@ -293,7 +295,26 @@ pub fn extend(space: &mut Space, seqs: &[u8], asks: &[Ask], a: i32, b: i32, cost
         oe_ins: V::splat(oe_ins as u8),
         e_ins: V::splat(e_ins as u8),
     };
-    let p = Rows { q: q.as_ptr(), t: t.as_ptr(), h: h.as_mut_ptr(), e: e.as_mut_ptr() };
+    let p = Rows { q: q.as_ptr(), t: tp as *const u8, h: h.as_mut_ptr(), e: e.as_mut_ptr() };
+    // 目标按行转置，要用到时才取，每次 CHUNK 行：多数道远在 lasts 以前就停了
+    let mut filled = 0usize;
+    let same = oe_del == oe_ins && e_del == e_ins;
+    // 各道最后一列（第 qlen 列）的位置。按 qlen 排过序，一批里不同的 qlen 不多：每种读一次，用掩码挑出各道的
+    let (mut tail_cols, mut tail_masks, mut n_tails) = ([0usize; LANES], [[0u8; LANES]; LANES], 0usize);
+    l = 0;
+    while l < n {
+        let c = qlens[l] as usize * LANES;
+        let mut x = 0;
+        while x < n_tails && tail_cols[x] != c {
+            x += 1;
+        }
+        if x == n_tails {
+            tail_cols[x] = c;
+            n_tails += 1;
+        }
+        tail_masks[x][l] = 0xff;
+        l += 1;
+    }
 
     let half = |x: &[i16; LANES], k: usize| I::from_slice(&x[k * 16..k * 16 + 16]);
     let last = both!(|k| half(&lasts, k));
@@ -370,30 +391,60 @@ pub fn extend(space: &mut Space, seqs: &[u8], asks: &[Ask], a: i32, b: i32, cost
                 rest = pick(inside, both!(|k| s(a) * (qlen[k] - s(1) - s(from))), [zero; 2]);
             }
             let (ev, rv) = (narrow(ends), narrow(rest));
+            while i as usize >= filled {
+                let upto = filled + CHUNK;
+                let mut l = 0;
+                while l < n {
+                    let (s, stop) = (asks[l], (lasts[l] as usize).min(upto));
+                    let mut r = filled;
+                    while r < stop {
+                        unsafe {
+                            let c = *src.add(s.target + r);
+                            codes |= c;
+                            *tp.add(r * LANES + l) = c;
+                        }
+                        r += 1;
+                    }
+                    l += 1;
+                }
+                filled = upto;
+            }
+            // 有 N 的行以后都用带 N 的算法，它在没有 N 的格子上结果相同
+            let with_n = codes > 3;
             let tv = unsafe { (p.t.add(i as usize * LANES) as *const V).read_unaligned() };
-            let h1v = found.h1;
+            // 隔开：不然编译器会让循环里的 h1 一直保持 narrow 拼出来的半边交错的样子，每格多做几次换位
+            let h1v = std::hint::black_box(found.h1);
             let (f, t) = (from as usize, to as usize);
             found = unsafe {
-                match (with_n, stale, hope_row) {
-                    (false, false, false) => row::<false, false, false>(p, k, f, t, ev, tv, h1v, rv),
-                    (false, false, true) => row::<false, false, true>(p, k, f, t, ev, tv, h1v, rv),
-                    (false, true, false) => row::<false, true, false>(p, k, f, t, ev, tv, h1v, rv),
-                    (false, true, true) => row::<false, true, true>(p, k, f, t, ev, tv, h1v, rv),
-                    (true, false, false) => row::<true, false, false>(p, k, f, t, ev, tv, h1v, rv),
-                    (true, false, true) => row::<true, false, true>(p, k, f, t, ev, tv, h1v, rv),
-                    (true, true, false) => row::<true, true, false>(p, k, f, t, ev, tv, h1v, rv),
-                    (true, true, true) => row::<true, true, true>(p, k, f, t, ev, tv, h1v, rv),
+                match (with_n, stale, hope_row, same) {
+                    (false, false, false, false) => row::<false, false, false, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, false, false, true) => row::<false, false, false, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, false, true, false) => row::<false, false, true, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, false, true, true) => row::<false, false, true, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, true, false, false) => row::<false, true, false, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, true, false, true) => row::<false, true, false, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, true, true, false) => row::<false, true, true, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, true, true, true) => row::<false, true, true, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, false, false, false) => row::<true, false, false, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, false, false, true) => row::<true, false, false, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, false, true, false) => row::<true, false, true, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, false, true, true) => row::<true, false, true, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, true, false, false) => row::<true, true, false, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, true, false, true) => row::<true, true, false, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, true, true, false) => row::<true, true, true, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, true, true, true) => row::<true, true, true, true>(p, k, f, t, ev, tv, h1v, rv),
                 }
             };
         }
         // 走到最后一列的，h1 是 H(i, qlen-1)，写在 eh[qlen]；这一行没有格子的是第 -1 列的初值
-        let mut tail = [0u8; LANES];
-        l = 0;
-        while l < n {
-            tail[l] = unsafe { *p.h.add(qlens[l] as usize * LANES + l) };
-            l += 1;
+        let mut tail = k.zero;
+        let mut x = 0;
+        while x < n_tails {
+            let v = unsafe { (p.h.add(tail_cols[x]) as *const V).read_unaligned() };
+            tail = tail | (v & V::from_array(tail_masks[x]));
+            x += 1;
         }
-        let tail = widen(V::from_array(tail));
+        let tail = widen(tail);
         let h1 = pick(inside, tail, h1);
         let (m, mj) = (widen(found.m), widen(found.mj));
         // 都是列号加一

@@ -19,6 +19,7 @@
 use std::simd::prelude::*;
 
 type V = Simd<u8, 32>;
+type W = Simd<u16, 16>;
 
 /// 主对角线断了：H 到了 0
 const DEAD: i32 = -(1 << 28);
@@ -117,6 +118,8 @@ pub struct Scout {
     query: Vec<u8>,
     /// 各对角线的命中数，下标是 i - j + 查询长 - 1
     hits: Vec<u8>,
+    /// 以目标每一位结尾的词
+    codes: Vec<u16>,
     /// 命中多的对角线
     strong: Vec<Lane>,
     /// 还要做动态规划的各片对角线
@@ -195,6 +198,7 @@ impl Scout {
             links: Vec::new(),
             query: Vec::new(),
             hits: Vec::new(),
+            codes: Vec::new(),
             strong: Vec::new(),
             strips: Vec::new(),
             lines: (0, 0),
@@ -253,30 +257,75 @@ impl Scout {
         let k = self.k;
         let qlen = self.query.len() - 32;
         let n = target.len();
-        let mask = (1usize << (2 * k)) - 1;
+        // 目标的奇数位和偶数位分开数，最后相加：真正的那条对角线每一位都命中，同一格连着加会一次等一次
+        let stride = (n + qlen + 32 + 31) & !31;
         self.hits.clear();
-        self.hits.resize(n + qlen + 32, 0);
+        self.hits.resize(2 * stride, 0);
+        if n < k {
+            return;
+        }
+        // 先一次算出以每一位结尾的词，免得一位等一位
+        self.codes.clear();
+        self.codes.resize(n, 0);
+        let (t, codes) = (target.as_ptr(), self.codes.as_mut_ptr());
+        let mut i = k - 1;
+        while i + 16 <= n {
+            let mut w = W::splat(0);
+            let mut m = 0usize;
+            while m < k {
+                let b = unsafe { (t.add(i + 1 - k + m) as *const Simd<u8, 16>).read_unaligned() };
+                w = (w << W::splat(2)) | b.cast::<u16>();
+                m += 1;
+            }
+            unsafe { (codes.add(i) as *mut W).write_unaligned(w) };
+            i += 16;
+        }
+        while i < n {
+            let mut w = 0u16;
+            let mut m = 0usize;
+            while m < k {
+                w = w << 2 | unsafe { *t.add(i + 1 - k + m) } as u16;
+                m += 1;
+            }
+            unsafe { *codes.add(i) = w };
+            i += 1;
+        }
         let hits = self.hits.as_mut_ptr();
         let (heads, links) = (self.heads.as_ptr(), self.links.as_ptr());
-        let mut word = 0usize;
-        let mut i = 0usize;
-        while i < n {
-            unsafe {
-                word = (word << 2 | *target.as_ptr().add(i) as usize) & mask;
-                let mut j = *heads.add(word) as usize;
-                // 前 k - 1 个词不完整
-                if i + 1 < k { j = 0; }
-                let row = hits.add(i + qlen);
-                // 查询下标是 j - 1，所以对角线的下标是 i - (j - 1) + qlen - 1。多数词没有命中，命中两处的很少，
-                // 有没有第一处很难预测，所以不分支
-                *row.sub(j) += (j != 0) as u8;
+        // 查询下标是 j - 1，所以对角线的下标是 i - (j - 1) + qlen - 1。多数词没有命中，命中两处的很少，
+        // 有没有第一处很难预测，所以不分支
+        let add = |row: *mut u8, word: u16| unsafe {
+            let mut j = *heads.add(word as usize) as usize;
+            *row.sub(j) += (j != 0) as u8;
+            j = *links.add(j) as usize;
+            while j != 0 {
+                *row.sub(j) += 1;
                 j = *links.add(j) as usize;
-                while j != 0 {
-                    *row.sub(j) += 1;
-                    j = *links.add(j) as usize;
-                }
             }
-            i += 1;
+        };
+        let mut i = k - 1;
+        let half = |i: usize| unsafe { hits.add((i & 1) * stride + i + qlen) };
+        let (mut even, mut odd) = (half(i), half(i + 1));
+        while i + 1 < n {
+            unsafe {
+                add(even, *codes.add(i));
+                add(odd, *codes.add(i + 1));
+                even = even.add(2);
+                odd = odd.add(2);
+            }
+            i += 2;
+        }
+        if i < n {
+            add(even, unsafe { *codes.add(i) });
+        }
+        // 每条对角线的命中不超过查询长，两半相加不会溢出
+        let mut at = 0usize;
+        while at < stride {
+            unsafe {
+                let sum = load(hits.add(at)) + load(hits.add(stride + at));
+                (hits.add(at) as *mut V).write_unaligned(sum);
+            }
+            at += 32;
         }
     }
 
