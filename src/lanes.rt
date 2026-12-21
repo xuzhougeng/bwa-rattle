@@ -1,0 +1,484 @@
+//! 成批延伸：最多 32 次 ksw_extend2 一起算，每次占 8 位向量的一道。
+//!
+//! 逐行照搬 C：每道有自己的 beg、end，只有 [beg, end] 里的格子写回 eh 数组，所以 eh（连同 C 没有覆盖的旧值）
+//! 与 C 一样，结果逐字段相同。一行从各道 beg 的最小值算到 end 的最大值，别的道带外的格子算了不写。
+//! 只是 gscore 不大于 0 或者不大于 score - bonus 时，它和 gtle 没有意义（调用者也不用）。
+//! 每行结束时各道的账（最高分、gscore、z-drop、下一行的 beg 和 end）也用向量记，行号会超过 255，用 16 位。
+//!
+//! 提前停：以后的格子都要经过这一行的某一格，或者第 -1 列的初值，或者第一行还没被覆盖的初值；从第 j 列走到
+//! 最后一列最多再得 a * (qlen - 1 - j)。（下一行读到的 E 不超过这一行同列的 H。）这个上界不超过已有的最高分，
+//! 又改变不了 gscore 的用法时，这一道以后的行都不会改变结果，就停。每 4 行看一次。
+//!
+//! 普通 Rattle（.rt），--unproved 构建里没有检查。
+
+use std::simd::prelude::*;
+
+use crate::wide::{Answer, Costs};
+
+type V = Simd<u8, 32>;
+type I = Simd<i16, 16>;
+type B = Mask<i16, 16>;
+
+/// 一批最多几道
+pub const LANES: usize = 32;
+/// 查询最长多少
+pub const LONGEST: i32 = 250;
+
+/// 一次延伸的输入
+#[derive(Clone, Copy)]
+pub struct Ask {
+    /// 查询和目标在 `seqs` 里从哪里开始
+    pub query: usize,
+    pub qlen: i32,
+    pub target: usize,
+    pub tlen: i32,
+    pub h0: i32,
+    /// 已经按 C 收窄过的带宽
+    pub w: i32,
+    pub bonus: i32,
+    /// max_off 到了它就停，这时其余字段没有意义
+    pub give_up: i32,
+}
+
+/// 反复使用的内存
+#[derive(Drop)]
+pub struct Space {
+    /// 计数（只用于测量）：各道算过的格子、向量算过的格子、行数、各道的行数
+    pub lane_cells: u64,
+    pub vector_cells: u64,
+    pub rows: u64,
+    pub lane_rows: u64,
+    /// 各道因上界停在哪一行（没有是 -1）、那时的上界、上界由哪一项给出（0 这一行的格子，1 第 -1 列的初值，
+    /// 2 第一行没被覆盖的初值）：以后 C 算的格子都不应超过它（只用于检验）
+    pub quiet: [(i32, i32, i32); LANES],
+    q: Vec<u8>,
+    t: Vec<u8>,
+    h: Vec<u8>,
+    e: Vec<u8>,
+}
+
+impl Space {
+    pub fn new() -> Space {
+        Space { lane_cells: 0, vector_cells: 0, rows: 0, lane_rows: 0, quiet: [(-1, 0, 0); LANES], q: Vec::new(), t: Vec::new(), h: Vec::new(), e: Vec::new() }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Steps {
+    zero: V,
+    one: V,
+    none: V,
+    step: V,
+    matched: V,
+    unknown: V,
+    four: V,
+    bias: V,
+    oe_del: V,
+    e_del: V,
+    oe_ins: V,
+    e_ins: V,
+}
+
+/// 按道排的查询、目标，和 eh 数组（每格 H、E 各一个向量）
+#[derive(Clone, Copy, Drop)]
+struct Rows {
+    q: *const u8,
+    t: *const u8,
+    h: *mut u8,
+    e: *mut u8,
+}
+
+/// 一行算完得到的：最后一格的 hb（不用）、最高分和它的位置、eh 里第一个和最后一个非零格、以后的格子的上界
+#[derive(Clone, Copy, Drop)]
+struct Found {
+    h1: V,
+    m: V,
+    mj: V,
+    first: V,
+    last: V,
+    hope: V,
+}
+
+#[inline(always)]
+fn bits(m: Mask<i8, 32>) -> V {
+    m.to_simd().cast::<u8>()
+}
+
+#[inline(always)]
+fn widen(v: V) -> [I; 2] {
+    let lo: Simd<u8, 16> = simd_swizzle!(v, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let hi: Simd<u8, 16> = simd_swizzle!(v, [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+    [lo.cast::<i16>(), hi.cast::<i16>()]
+}
+
+/// 各道的值都在 0 到 255 之间
+#[inline(always)]
+fn narrow(x: [I; 2]) -> V {
+    let (lo, hi) = (x[0].cast::<u8>(), x[1].cast::<u8>());
+    simd_swizzle!(lo, hi, [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    ])
+}
+
+/// 算一行的第 from 到第 to 格（含）。first、last、mj 都是列号加一；first 没有时是 255，另两个是 0
+#[inline(always)]
+unsafe fn row<const WITH_N: bool, const STALE: bool, const HOPE: bool>(
+    p: Rows, k: Steps, from: usize, to: usize, ends: V, tv: V, h1: V, rest: V,
+) -> Found {
+    let zero = k.zero;
+    let (mut h1, mut f, mut m, mut mj, mut hope, mut rest) = (h1, zero, zero, zero, zero, rest);
+    let (mut first, mut last) = (k.none, zero);
+    // 无符号数异或 0x80 以后按有符号比较。next 是列号加一
+    let flip = V::splat(0x80);
+    let signed = |v: V| (v ^ flip).cast::<i8>();
+    let (end1, end2) = (signed(ends + k.one), signed(ends + k.one + k.one));
+    let mut next = V::splat(from as u8 + 1);
+    let mut nx = signed(next);
+    let one = Simd::<i8, 32>::splat(1);
+    let mut j = from;
+    while j <= to {
+        // beg 左边的格子存的都是 0（见 extend），算出来也都是 0，不用另外截
+        let lt_end = bits(end1.simd_gt(nx));
+        let le_end = end2.simd_gt(nx);
+        let (hj, ej) = unsafe { (p.h.add(j * LANES), p.e.add(j * LANES)) };
+        let qj = unsafe { (p.q.add(j * LANES) as *const V).read_unaligned() };
+        let mut s = bits(qj.simd_eq(tv)) & k.matched;
+        if WITH_N {
+            s = ((qj | tv) & k.four).simd_ne(zero).select(k.unknown, s);
+        }
+        let old_h = unsafe { (hj as *const V).read_unaligned() };
+        let old_e = unsafe { (ej as *const V).read_unaligned() };
+        let big_m = !bits(old_h.simd_eq(zero)) & old_h.saturating_add(s).saturating_sub(k.bias);
+        let hh = big_m.simd_max(old_e).simd_max(f);
+        // 写回：[beg, end) 里是 H(i, j-1) 和 E(i+1, j)，第 end 格是 H(i, end-1) 和 0，更右的不动。
+        // 更右的 E 总是 0；H 也是，除非第一行的初值还在。
+        // h1 是上一格的 hb：end 以右是 0，第 beg 格是这一行第 -1 列的初值（beg 为 0 时；否则 0）
+        let new_h = if STALE { le_end.select(h1, old_h) } else { h1 };
+        let new_e = old_e.saturating_sub(k.e_del).simd_max(big_m.saturating_sub(k.oe_del)) & lt_end;
+        unsafe {
+            (hj as *mut V).write_unaligned(new_h);
+            (ej as *mut V).write_unaligned(new_e);
+        }
+        // end 以右的 f 只影响 end 以右的格子，那里的 hb 都截成 0
+        f = f.saturating_sub(k.e_ins).simd_max(big_m.saturating_sub(k.oe_ins));
+        let hb = hh & lt_end;
+        h1 = hb;
+        // 带外的 hb 是 0，m 已经大于 0 时不会更新 mj；m 还是 0 时记下的，后面带内的格子会改掉，或者这一道就停了
+        let up = bits(hb.simd_max(m).simd_eq(hb));
+        mj = mj.simd_max(next & up);
+        m = m.simd_max(hb);
+        // 下一行的 beg 和 end：[beg, end] 里第一个和最后一个非零格。第一个落在 end 上时，C 的 beg 也是 end
+        let mut empty = bits((new_h | new_e).simd_eq(zero));
+        if STALE {
+            empty = empty | !bits(le_end);
+        }
+        first = first.simd_min(next | empty);
+        last = last.simd_max(next & !empty);
+        if HOPE {
+            hope = hope.simd_max(hb.saturating_add(rest));
+            rest = rest.saturating_sub(k.step);
+        }
+        next = next + k.one;
+        nx = nx + one;
+        j += 1;
+    }
+    Found { h1, m, mj, first, last, hope }
+}
+
+/// 得分参数放得进 8 位：匹配 a、错配 -b、N 为 -1，各罚分不超过 255
+pub fn suits(a: i32, b: i32, costs: Costs) -> bool {
+    a >= 1 && b >= 1 && a + b <= 255
+        && costs.oe_del >= 0 && costs.oe_del <= 255 && costs.e_del >= 0 && costs.e_del <= costs.oe_del && costs.e_del <= 128
+        && costs.oe_ins >= 0 && costs.oe_ins <= 255 && costs.e_ins >= 0 && costs.e_ins <= costs.oe_ins && costs.e_ins <= 128
+        && costs.zdrop <= 10000
+}
+
+/// 这一次放得进 8 位：所有得分加上 b 不超过 255。查询和目标只能有 0 到 4 的编码，带宽不小于 0
+pub fn fits(a: i32, b: i32, h0: i32, qlen: i32) -> bool {
+    h0 >= 1 && qlen >= 1 && qlen <= LONGEST && h0 as i64 + a as i64 * qlen as i64 + b as i64 <= 255
+}
+
+/// 两半各算一次
+macro_rules! both {
+    (|$k:ident| $e:expr) => {
+        [{ let $k = 0usize; $e }, { let $k = 1usize; $e }]
+    };
+}
+
+#[inline(always)]
+fn pick(m: [B; 2], x: [I; 2], y: [I; 2]) -> [I; 2] {
+    [m[0].select(x[0], y[0]), m[1].select(x[1], y[1])]
+}
+
+/// 算 `asks` 里的各次延伸（不超过 LANES 次），结果依次放进 `out`。
+/// 要求 `suits(a, b, costs)`，每次都 `fits`，带宽不小于 0。
+pub fn extend(space: &mut Space, seqs: &[u8], asks: &[Ask], a: i32, b: i32, costs: Costs, out: &mut [Answer]) {
+    let n = asks.len();
+    let Costs { oe_del, e_del, oe_ins, e_ins, zdrop } = costs;
+    // 各道算到第几行为止：第 qlen + w 行的 beg 已经到了 qlen，C 在那里一定停
+    let mut lasts = [0i16; LANES];
+    let (mut qlens, mut ws, mut h0s, mut bonuses, mut give_ups) = ([0i16; LANES], [0i16; LANES], [0i16; LANES], [0i16; LANES], [0i16; LANES]);
+    let mut lives = [0i16; LANES];
+    let (mut widest, mut rows) = (0i32, 0i32);
+    // 第一行的初值在带外还没有降到 0 的：带外的格子可能不是 0
+    let mut stale = false;
+    let mut l = 0;
+    while l < n {
+        let s = asks[l];
+        let last = lower(s.tlen, s.qlen + s.w + 1);
+        lasts[l] = last as i16;
+        qlens[l] = s.qlen as i16;
+        ws[l] = lower(s.w, 10000) as i16;
+        h0s[l] = s.h0 as i16;
+        bonuses[l] = lower(higher(s.bonus, -10000), 10000) as i16;
+        give_ups[l] = lower(s.give_up, 10000) as i16;
+        lives[l] = 1;
+        widest = higher(widest, s.qlen);
+        rows = higher(rows, last);
+        stale |= s.qlen > s.w + 1 && s.h0 - oe_ins - e_ins * s.w > 0;
+        l += 1;
+    }
+    let width = widest as usize + 2;
+    let Space { q, t, h, e, lane_cells, vector_cells, rows: row_count, lane_rows, quiet: quiet_out } = space;
+    q.clear();
+    q.resize(width * LANES, 0);
+    t.clear();
+    t.resize(rows as usize * LANES + LANES, 0);
+    h.clear();
+    h.resize(width * LANES, 0);
+    e.clear();
+    e.resize(width * LANES, 0);
+    let mut with_n = false;
+    l = 0;
+    while l < n {
+        let s = asks[l];
+        let mut j = 0usize;
+        while j < s.qlen as usize {
+            let c = seqs[s.query + j];
+            with_n |= c > 3;
+            q[j * LANES + l] = c;
+            j += 1;
+        }
+        let mut i = 0usize;
+        while i < lasts[l] as usize {
+            let c = seqs[s.target + i];
+            with_n |= c > 3;
+            t[i * LANES + l] = c;
+            i += 1;
+        }
+        // 第一行：开头就插入
+        h[l] = s.h0 as u8;
+        let mut v = s.h0 - oe_ins;
+        j = 1;
+        while j <= s.qlen as usize && v > 0 {
+            h[j * LANES + l] = v as u8;
+            v -= e_ins;
+            j += 1;
+        }
+        l += 1;
+    }
+
+    let k = Steps {
+        zero: V::splat(0),
+        one: V::splat(1),
+        none: V::splat(255),
+        step: V::splat(a as u8),
+        matched: V::splat((a + b) as u8),
+        unknown: V::splat((b - 1) as u8),
+        four: V::splat(4),
+        bias: V::splat(b as u8),
+        oe_del: V::splat(oe_del as u8),
+        e_del: V::splat(e_del as u8),
+        oe_ins: V::splat(oe_ins as u8),
+        e_ins: V::splat(e_ins as u8),
+    };
+    let p = Rows { q: q.as_ptr(), t: t.as_ptr(), h: h.as_mut_ptr(), e: e.as_mut_ptr() };
+
+    let half = |x: &[i16; LANES], k: usize| I::from_slice(&x[k * 16..k * 16 + 16]);
+    let last = both!(|k| half(&lasts, k));
+    let qlen = both!(|k| half(&qlens, k));
+    let w = both!(|k| half(&ws, k));
+    let h0 = both!(|k| half(&h0s, k));
+    let bonus = both!(|k| half(&bonuses, k));
+    let give_up = both!(|k| half(&give_ups, k));
+    let s = |v: i32| I::splat(v as i16);
+    let (zero, minus, none) = (s(0), s(-1), s(255));
+    // 各道的账
+    let mut beg = [zero; 2];
+    let mut end = qlen;
+    let mut max = h0;
+    let (mut max_i, mut max_j, mut max_ie, mut gscore) = ([minus; 2], [minus; 2], [minus; 2], [minus; 2]);
+    let mut max_off = [zero; 2];
+    // 写过的格子最远到哪里；再往右的还是第一行的初值
+    let mut reached = [minus; 2];
+    let mut alive = [half(&lives, 0).simd_ne(zero), half(&lives, 1).simd_ne(zero)];
+    // 因上界停的行和上界
+    let (mut quiet_i, mut quiet_most, mut quiet_term) = ([minus; 2], [zero; 2], [zero; 2]);
+
+    let mut i = 0i32;
+    loop {
+        // 这一行的带
+        let iv = s(i);
+        // 第 -1 列的初值比 h0 少多少
+        let down = s(lower(oe_del + e_del * i, 30000));
+        let mut inside = alive;
+        let mut h1 = [zero; 2];
+        let mut rest = [zero; 2];
+        let mut k2 = 0;
+        while k2 < 2 {
+            alive[k2] = alive[k2] & iv.simd_lt(last[k2]);
+            // 带的左端右移了一格：掉出去的那一列清零。C 以后不读它，这里别的道要算到那里时读到 0，
+            // beg 左边的格子就都是 0（因截短而掉出去的本来就是 0）
+            let old = beg[k2];
+            beg[k2] = beg[k2].simd_max(iv - w[k2]);
+            let mut moved = (alive[k2] & beg[k2].simd_gt(old)).to_bitmask();
+            if moved != 0 {
+                let cols = old.to_array();
+                while moved != 0 {
+                    let b = moved.trailing_zeros() as usize;
+                    moved &= moved - 1;
+                    let at = cols[b] as usize * LANES + k2 * 16 + b;
+                    unsafe {
+                        *p.h.add(at) = 0;
+                        *p.e.add(at) = 0;
+                    }
+                }
+            }
+            end[k2] = end[k2].simd_min(iv + w[k2] + s(1)).simd_min(qlen[k2]);
+            inside[k2] = alive[k2] & beg[k2].simd_lt(end[k2]);
+            h1[k2] = beg[k2].simd_eq(zero).select((h0[k2] - down).simd_max(zero), zero);
+            k2 += 1;
+        }
+        if !(alive[0] | alive[1]).any() {
+            break;
+        }
+        let begs = pick(inside, beg, [none; 2]);
+        let ends = pick(inside, end, [zero; 2]);
+        let from = begs[0].simd_min(begs[1]).reduce_min() as i32;
+        let to = pick(inside, end, [minus; 2]);
+        let to = to[0].simd_max(to[1]).reduce_max() as i32;
+        let hope_row = i & 3 == 3;
+        let mut found = Found { h1: narrow(h1), m: k.zero, mj: k.zero, first: k.none, last: k.zero, hope: k.zero };
+        *row_count += 1;
+        if from <= to {
+            *vector_cells += (to - from + 1) as u64;
+            let span = pick(inside, both!(|k| ends[k] - begs[k] + s(1)), [zero; 2]);
+            *lane_cells += (span[0] + span[1]).reduce_sum() as u64;
+            *lane_rows += (inside[0].to_bitmask().count_ones() + inside[1].to_bitmask().count_ones()) as u64;
+            if hope_row {
+                rest = pick(inside, both!(|k| s(a) * (qlen[k] - s(1) - s(from))), [zero; 2]);
+            }
+            let (ev, rv) = (narrow(ends), narrow(rest));
+            let tv = unsafe { (p.t.add(i as usize * LANES) as *const V).read_unaligned() };
+            let h1v = found.h1;
+            let (f, t) = (from as usize, to as usize);
+            found = unsafe {
+                match (with_n, stale, hope_row) {
+                    (false, false, false) => row::<false, false, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, false, true) => row::<false, false, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, true, false) => row::<false, true, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (false, true, true) => row::<false, true, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, false, false) => row::<true, false, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, false, true) => row::<true, false, true>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, true, false) => row::<true, true, false>(p, k, f, t, ev, tv, h1v, rv),
+                    (true, true, true) => row::<true, true, true>(p, k, f, t, ev, tv, h1v, rv),
+                }
+            };
+        }
+        // 走到最后一列的，h1 是 H(i, qlen-1)，写在 eh[qlen]；这一行没有格子的是第 -1 列的初值
+        let mut tail = [0u8; LANES];
+        l = 0;
+        while l < n {
+            tail[l] = unsafe { *p.h.add(qlens[l] as usize * LANES + l) };
+            l += 1;
+        }
+        let tail = widen(V::from_array(tail));
+        let h1 = pick(inside, tail, h1);
+        let (m, mj) = (widen(found.m), widen(found.mj));
+        // 都是列号加一
+        let (first, lastnz, hope) = (widen(found.first), widen(found.last), widen(found.hope));
+        let mj = both!(|k| mj[k] - s(1));
+        k2 = 0;
+        while k2 < 2 {
+            let live = alive[k2];
+            let (b0, e0) = (beg[k2], end[k2]);
+            // 走到了最后一列
+            let g = live & b0.simd_max(e0).simd_eq(qlen[k2]) & gscore[k2].simd_le(h1[k2]);
+            max_ie[k2] = g.select(iv, max_ie[k2]);
+            gscore[k2] = g.select(h1[k2], gscore[k2]);
+            // 这一行没有格子时 m 是 0
+            let dead = m[k2].simd_eq(zero);
+            let better = live & !dead & m[k2].simd_gt(max[k2]);
+            max[k2] = better.select(m[k2], max[k2]);
+            max_i[k2] = better.select(iv, max_i[k2]);
+            max_j[k2] = better.select(mj[k2], max_j[k2]);
+            let d = mj[k2] - iv;
+            max_off[k2] = better.select(max_off[k2].simd_max(d.simd_max(-d)), max_off[k2]);
+            let mut stop = dead | (better & max_off[k2].simd_ge(give_up[k2]));
+            if zdrop > 0 {
+                // 差到 255 以上时 z-drop 不会发生：max - m 不到 255
+                let (di, dj) = (iv - max_i[k2], mj[k2] - max_j[k2]);
+                let cap = s(255);
+                let lost = di.simd_gt(dj).select((di - dj).simd_min(cap) * s(e_del), (dj - di).simd_min(cap) * s(e_ins));
+                stop = stop | (!dead & !better & (max[k2] - m[k2] - lost).simd_gt(s(zdrop)));
+            }
+            // 下一行只算两端非零的部分
+            let nb = first[k2].simd_eq(none).select(e0, first[k2] - s(1));
+            let to = (lastnz[k2].simd_ne(zero) & lastnz[k2].simd_gt(nb)).select(lastnz[k2] - s(1), nb - s(1));
+            beg[k2] = live.select(nb, b0);
+            end[k2] = live.select((to + s(2)).simd_min(qlen[k2]), e0);
+            reached[k2] = live.select(reached[k2].simd_max(e0), reached[k2]);
+            if hope_row {
+                // 以后的格子最多能有多少分。这一行第 -1 列的初值存在 eh[0]，下一行沿对角线读到它；以后各行的初值更低
+                let mut most = hope[k2];
+                let mut term = zero;
+                let edge = nb.simd_eq(zero) & (iv + s(1) - w[k2]).simd_le(zero);
+                let x = h0[k2] - down + s(a) * qlen[k2];
+                term = (edge & x.simd_gt(most)).select(s(1), term);
+                most = edge.select(most.simd_max(x), most);
+                let r = reached[k2] + s(1);
+                let v = h0[k2] - s(oe_ins) - s(e_ins) * (r - s(1));
+                let old = r.simd_le(qlen[k2] - s(1)) & v.simd_gt(zero);
+                let x = v + s(a) * (qlen[k2] - r);
+                term = (old & x.simd_gt(most)).select(s(2), term);
+                most = old.select(most.simd_max(x), most);
+                let quiet = most.simd_lt(none) & most.simd_le(max[k2])
+                    & (most.simd_lt(gscore[k2]) | most.simd_le(max[k2] - bonus[k2]));
+                let first_quiet = live & quiet & quiet_i[k2].simd_lt(zero);
+                quiet_i[k2] = first_quiet.select(iv, quiet_i[k2]);
+                quiet_most[k2] = first_quiet.select(most, quiet_most[k2]);
+                quiet_term[k2] = first_quiet.select(term, quiet_term[k2]);
+                stop = stop | quiet;
+            }
+            alive[k2] = live & !stop;
+            k2 += 1;
+        }
+        i += 1;
+    }
+    let get = |x: [I; 2]| {
+        let mut y = [0i16; LANES];
+        y[..16].copy_from_slice(&x[0].to_array());
+        y[16..].copy_from_slice(&x[1].to_array());
+        y
+    };
+    let (max, max_i, max_j, max_ie, gscore, max_off) = (get(max), get(max_i), get(max_j), get(max_ie), get(gscore), get(max_off));
+    let (quiet_i, quiet_most, quiet_term) = (get(quiet_i), get(quiet_most), get(quiet_term));
+    l = 0;
+    while l < n {
+        quiet_out[l] = (quiet_i[l] as i32, quiet_most[l] as i32, quiet_term[l] as i32);
+        out[l] = [
+            max[l] as i32, max_j[l] as i32 + 1, max_i[l] as i32 + 1, max_ie[l] as i32 + 1, gscore[l] as i32, max_off[l] as i32,
+        ];
+        l += 1;
+    }
+}
+
+#[inline(always)]
+fn higher(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+#[inline(always)]
+fn lower(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}

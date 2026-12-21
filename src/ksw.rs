@@ -117,6 +117,20 @@ pub fn extend(
     if let Some(x) = extend_diagonal(opt, query, target, w, h0) {
         return x;
     }
+    extend_rest(buf, opt, query, target, w, end_bonus, h0, give_up)
+}
+
+/// 同上，已知只沿对角线走的延伸不成立
+pub fn extend_rest(
+    buf: &mut KswBuf,
+    opt: &MemOpt,
+    query: &[u8],
+    target: &[u8],
+    w: i32,
+    end_bonus: i32,
+    h0: i32,
+    give_up: i32,
+) -> Extension {
     let over = match course(buf, opt, query, target, w, end_bonus, h0) {
         Course::Straight([score, end, gscore]) => {
             return Extension { score, qle: end, tle: end, gtle: query.len() as i32, gscore, max_off: 0 };
@@ -219,7 +233,7 @@ pub fn plain(opt: &MemOpt) -> bool {
 }
 
 /// 带宽过大时收窄
-fn narrowed(opt: &MemOpt, qlen: i32, w: i32, end_bonus: i32) -> i32 {
+pub fn narrowed(opt: &MemOpt, qlen: i32, w: i32, end_bonus: i32) -> i32 {
     let reach = qlen.wrapping_mul(max_score(opt)).wrapping_add(end_bonus);
     let max_ins = c_int(reach.wrapping_sub(opt.o_ins) as f64 / opt.e_ins as f64 + 1.0).max(1);
     let max_del = c_int(reach.wrapping_sub(opt.o_del) as f64 / opt.e_del as f64 + 1.0).max(1);

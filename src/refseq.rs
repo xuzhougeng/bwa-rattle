@@ -196,6 +196,11 @@ impl RefSeq {
     /// bns_get_seq：取 [beg, end)，截到参考范围内；跨正反链分界时为空
     pub fn get_seq(&self, beg: i64, end: i64, seq: &mut Vec<u8>) {
         seq.clear();
+        self.append_seq(beg, end, seq);
+    }
+
+    /// 同上，但追加到 `seq` 后面
+    fn append_seq(&self, beg: i64, end: i64, seq: &mut Vec<u8>) {
         let (mut beg, mut end) = if end < beg { (end, beg) } else { (beg, end) };
         end = end.min(self.l_pac << 1);
         beg = beg.max(0);
@@ -207,6 +212,13 @@ impl RefSeq {
 
     /// bns_fetch_seq：同上，但先截到 `mid` 所在的 contig 之内。返回实际区间和 contig 号。
     pub fn fetch_seq(&self, beg: i64, mid: i64, end: i64, seq: &mut Vec<u8>) -> (i64, i64, i32) {
+        seq.clear();
+        self.append_fetched(beg, mid, end, seq)
+    }
+
+    /// 同上，但追加到 `seq` 后面
+    pub fn append_fetched(&self, beg: i64, mid: i64, end: i64, seq: &mut Vec<u8>) -> (i64, i64, i32) {
+        let start = seq.len();
         let (beg, end) = if end < beg { (end, beg) } else { (beg, end) };
         assert!(beg <= mid && mid < end);
         let (pos, is_rev) = self.depos(mid);
@@ -217,8 +229,8 @@ impl RefSeq {
             (far_beg, far_end) = ((self.l_pac << 1) - far_end, (self.l_pac << 1) - far_beg);
         }
         let (beg, end) = (beg.max(far_beg), end.min(far_end));
-        self.get_seq(beg, end, seq);
-        assert!(seq.len() as i64 == end - beg);
+        self.append_seq(beg, end, seq);
+        assert!((seq.len() - start) as i64 == end - beg);
         (beg, end, rid)
     }
 }

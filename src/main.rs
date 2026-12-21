@@ -45,6 +45,7 @@ mod index;
 mod inflate;
 mod ksort;
 mod ksw;
+mod lanes;
 mod mathx;
 mod mems;
 mod opts;

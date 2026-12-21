@@ -1,8 +1,9 @@
 //! 把链延伸成比对区域：bwamem.c 的 mem_flt_chained_seeds 和 mem_chain2aln。
 
-use crate::chain::{ChainBuf, Seed};
+use crate::chain::{Chain, ChainBuf, Seed};
 use crate::ksort;
-use crate::ksw;
+use crate::ksw::{self, Extension, KswBuf};
+use crate::lanes;
 use crate::mathx::{c_int, log};
 use crate::opts::MemOpt;
 use crate::out::{self, debug, debug_bases};
@@ -10,6 +11,7 @@ use crate::overlap::Spans;
 use crate::refseq::RefSeq;
 use crate::region::Region;
 use crate::scratch::AlignBuf;
+use crate::wide;
 
 const SHORT_EXT: i32 = 50;
 const SHORT_LEN: i32 = 200;
@@ -131,111 +133,331 @@ fn has_rival(s: &Seed, seeds: &[Seed], order: &[u64]) -> bool {
     false
 }
 
-/// mem_chain2aln：延伸一条链里的种子，得到的区域追加到 `regions`
-pub fn extend_chain(
-    opt: &MemOpt,
-    refseq: &RefSeq,
-    query: &[u8],
-    rid: i32,
-    frac_rep: f32,
-    seeds: &[Seed],
-    buf: &mut AlignBuf,
-    regions: &mut Vec<Region>,
-) {
-    if seeds.is_empty() {
-        return;
-    }
-    let l_query = query.len() as i32;
-    let l_pac = refseq.l_pac;
+/// 一次延伸要算的：查询和目标在 `seqs` 里的位置，以及参数（w 没有收窄）
+#[derive(Clone, Copy)]
+pub struct Want {
+    pub query: usize,
+    pub qlen: i32,
+    pub target: usize,
+    pub tlen: i32,
+    pub w: i32,
+    pub bonus: i32,
+    pub h0: i32,
+    pub give_up: i32,
+}
 
-    // 可能用到的最大参考范围
-    let (mut lo, mut hi) = (l_pac << 1, 0i64);
-    for t in seeds {
-        let rest = l_query - t.qbeg - t.len;
-        lo = lo.min(t.rbeg - (t.qbeg + max_gap(opt, t.qbeg)) as i64);
-        hi = hi.max(t.rbeg + t.len as i64 + (rest + max_gap(opt, rest)) as i64);
-    }
-    lo = lo.max(0);
-    hi = hi.min(l_pac << 1);
-    if lo < l_pac && l_pac < hi {
-        if seeds[0].rbeg < l_pac {
-            hi = l_pac;
-        } else {
-            lo = l_pac;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+    Done,
+}
+
+/// 延伸一个种子（向左、向右，带宽不够就加倍重来）。结果只取决于种子、它所在的链和查询，
+/// 与别的种子延伸的结果无关，所以可以先算
+#[derive(Clone, Copy)]
+struct Job {
+    /// 第几条链，链里按得分排的第几个
+    c: usize,
+    k: usize,
+    s: Seed,
+    a: Region,
+    aw: [i32; 2],
+    side: Side,
+    /// 第几次试（带宽每次加倍）、上一次的得分、向右延伸的初值
+    tries: i32,
+    prev: i32,
+    sc0: i32,
+    /// 这一轮已经交出去等结果了
+    queued: bool,
+}
+
+/// 一条链用到的参考序列：`rseq[at..at + (hi - lo)]` 是 [lo, hi)
+#[derive(Clone, Copy, Default)]
+struct Span {
+    lo: i64,
+    hi: i64,
+    at: usize,
+}
+
+const NONE: usize = usize::MAX;
+
+/// 最多先算后面几条链
+const AHEAD: usize = 64;
+
+/// mem_chain2aln 拆成几步：一条 read 的各条链依次走，要延伸种子时停下，把要算的交出去，结果交回来再接着走。
+/// 这样许多条 read 的延伸可以凑在一起算。种子要不要延伸，要看前面得到的区域，仍然按 C 的次序判断；
+/// 后面各条链得分最高的种子多半要延伸，先算着，轮到它时直接用。
+pub struct Walk {
+    chains: Vec<Chain>,
+    seeds: Vec<Seed>,
+    /// 各条链的种子按得分排的次序，放在与 `seeds` 相同的位置
+    orders: Vec<u64>,
+    spans_of: Vec<Span>,
+    rseq: Vec<u8>,
+    /// 得到的比对区域
+    regions: Vec<Region>,
+    spans: Spans,
+    /// 走到第几条链；这条链开始了没有；还有几个种子没看
+    c: usize,
+    started: bool,
+    k: usize,
+    /// 正在等的延伸
+    real: usize,
+    jobs: Vec<Job>,
+    /// 各条链得分最高的种子先算的是哪一个
+    first_job: Vec<usize>,
+    /// 先算到了第几条链
+    ahead: usize,
+    /// jobs 里这个之前的都算完了
+    live: usize,
+}
+
+impl Walk {
+    pub fn new() -> Walk {
+        Walk {
+            chains: Vec::new(),
+            seeds: Vec::new(),
+            orders: Vec::new(),
+            spans_of: Vec::new(),
+            rseq: Vec::new(),
+            regions: Vec::new(),
+            spans: Spans::new(),
+            c: 0,
+            started: false,
+            k: 0,
+            real: NONE,
+            jobs: Vec::new(),
+            first_job: Vec::new(),
+            ahead: 0,
+            live: 0,
         }
     }
-    let AlignBuf { ksw, rseq, rev_ref, rev_query, order, spans } = buf;
-    if regions.is_empty() {
-        spans.clear();
-    }
-    assert!(spans.len() == regions.len());
-    let (lo, hi, got) = refseq.fetch_seq(lo, seeds[0].rbeg, hi, rseq);
-    assert!(got == rid);
 
-    order.clear();
-    for (i, s) in seeds.iter().enumerate() {
-        order.push((s.score as u64) << 32 | i as u64);
-    }
-    ksort::sort_u64(order);
-
-    for k in (0..seeds.len()).rev() {
-        let s = seeds[order[k] as u32 as usize];
-        if let Some(i) = contained_in(opt, l_query, &s, regions, spans) {
-            let p = &regions[i];
-            debug!(
-                "** Seed({}) [{};{},{}] is almost contained in an existing alignment [{},{}) <=> [{},{})\n",
-                k, s.len, s.qbeg, s.rbeg, p.qb, p.qe, p.rb, p.re
-            );
-            if !has_rival(&s, seeds, &order[k + 1..]) {
-                order[k] = 0; // 标记为没有延伸
+    /// 从头开始延伸 `chains` 里的各条链（拿走，换回旧的空间）：先取出各条链用到的参考序列，排好种子
+    pub fn start(&mut self, opt: &MemOpt, refseq: &RefSeq, l_query: i32, chains: &mut ChainBuf) {
+        std::mem::swap(&mut self.chains, &mut chains.chains);
+        std::mem::swap(&mut self.seeds, &mut chains.seeds);
+        self.orders.clear();
+        self.orders.resize(self.seeds.len(), 0);
+        self.spans_of.clear();
+        self.rseq.clear();
+        let l_pac = refseq.l_pac;
+        for ch in self.chains.iter() {
+            if ch.n == 0 {
+                self.spans_of.push(Span::default());
                 continue;
             }
-            debug!("** Seed({k}) might lead to a different alignment even though it is contained. Extension will be performed.\n");
-        }
-
-        let mut a = Region::default();
-        a.rid = rid;
-        let mut aw = [opt.w, opt.w];
-        if out::debugging() {
-            let name = &refseq.contigs[rid as usize].name;
-            let mut line = format!("** ---> Extending from seed({}) [{};{},{}] @ ", k, s.len, s.qbeg, s.rbeg).into_bytes();
-            line.extend_from_slice(name);
-            line.extend_from_slice(b" <---\n");
-            out::write(&line);
-        }
-
-        let seed_score = s.len * opt.a;
-        if s.qbeg != 0 {
-            // 向左延伸：两条序列都反过来
-            rev_query.clear();
-            rev_query.extend_from_slice(&query[..s.qbeg as usize]);
-            rev_query.reverse();
-            rev_ref.clear();
-            rev_ref.extend_from_slice(&rseq[..(s.rbeg - lo) as usize]);
-            rev_ref.reverse();
-            let mut prev = -1;
-            let mut i = 0;
-            let x = loop {
-                aw[0] = opt.w << i;
-                if out::debugging() {
-                    debug_bases("*** Left ref:   ", rev_ref);
-                    debug_bases("*** Left query: ", rev_query);
+            let seeds = &self.seeds[ch.from..ch.from + ch.n];
+            // 可能用到的最大参考范围
+            let (mut lo, mut hi) = (l_pac << 1, 0i64);
+            for t in seeds {
+                let rest = l_query - t.qbeg - t.len;
+                lo = lo.min(t.rbeg - (t.qbeg + max_gap(opt, t.qbeg)) as i64);
+                hi = hi.max(t.rbeg + t.len as i64 + (rest + max_gap(opt, rest)) as i64);
+            }
+            lo = lo.max(0);
+            hi = hi.min(l_pac << 1);
+            if lo < l_pac && l_pac < hi {
+                if seeds[0].rbeg < l_pac {
+                    hi = l_pac;
+                } else {
+                    lo = l_pac;
                 }
-                let far = (aw[0] >> 1) + (aw[0] >> 2);
-                // 偏得太远就要换更宽的带重来，这一次的结果用不上，调试时才打印。这时得分已经超过初值，
-                // 不会等于 prev；下一轮是最后一轮，也不再看 prev
-                let give_up = if i + 1 < MAX_BAND_TRY && !out::debugging() { far } else { i32::MAX };
-                let x = ksw::extend(ksw, opt, rev_query, rev_ref, aw[0], opt.pen_clip5, seed_score, give_up);
+            }
+            let at = self.rseq.len();
+            let (lo, hi, got) = refseq.append_fetched(lo, seeds[0].rbeg, hi, &mut self.rseq);
+            assert!(got == ch.rid);
+            self.spans_of.push(Span { lo, hi, at });
+            let order = &mut self.orders[ch.from..ch.from + ch.n];
+            for (i, s) in seeds.iter().enumerate() {
+                order[i] = (s.score as u64) << 32 | i as u64;
+            }
+            ksort::sort_u64(order);
+        }
+        self.regions = Vec::new();
+        self.spans.clear();
+        self.c = 0;
+        self.started = false;
+        self.k = 0;
+        self.real = NONE;
+        self.jobs.clear();
+        self.first_job.clear();
+        self.first_job.resize(self.chains.len(), NONE);
+        self.ahead = 0;
+        self.live = 0;
+    }
+
+    /// 走完了，交出区域。少数 read 有几百条链，用过的空间很大，不留着（每个线程有许多份 Walk）
+    pub fn take_regions(&mut self) -> Vec<Region> {
+        if self.rseq.capacity() > 1 << 14 {
+            self.rseq = Vec::new();
+        }
+        if self.jobs.capacity() > 64 {
+            self.jobs = Vec::new();
+        }
+        if self.seeds.capacity() > 512 {
+            (self.seeds, self.orders) = (Vec::new(), Vec::new());
+        }
+        if self.chains.capacity() > 128 {
+            (self.chains, self.spans_of, self.first_job) = (Vec::new(), Vec::new(), Vec::new());
+        }
+        std::mem::take(&mut self.regions)
+    }
+
+    /// 按 C 的次序走，直到要等某个种子的延伸（返回它）或者走完（None）
+    fn advance(&mut self, opt: &MemOpt, refseq: &RefSeq, l_query: i32) -> Option<usize> {
+        loop {
+            if self.real != NONE {
+                let j = self.real;
+                if self.jobs[j].side != Side::Done {
+                    return Some(j);
+                }
+                self.finish_seed(j);
+                self.real = NONE;
+                continue;
+            }
+            if !self.started {
+                if self.c == self.chains.len() {
+                    return None;
+                }
+                debug!("* ---> Processing chain({}) <---\n", self.c);
+                self.k = self.chains[self.c].n;
+                self.started = true;
+            }
+            if self.k == 0 {
+                self.c += 1;
+                self.started = false;
+                continue;
+            }
+            self.k -= 1;
+            let (c, k) = (self.c, self.k);
+            let ch = self.chains[c];
+            let seeds = &self.seeds[ch.from..ch.from + ch.n];
+            let order = &mut self.orders[ch.from..ch.from + ch.n];
+            let s = seeds[order[k] as u32 as usize];
+            if let Some(i) = contained_in(opt, l_query, &s, &self.regions, &self.spans) {
+                let p = &self.regions[i];
                 debug!(
-                    "*** Left extension: prev_score={}; score={}; bandwidth={}; max_off_diagonal_dist={}\n",
-                    prev, x.score, aw[0], x.max_off
+                    "** Seed({}) [{};{},{}] is almost contained in an existing alignment [{},{}) <=> [{},{})\n",
+                    k, s.len, s.qbeg, s.rbeg, p.qb, p.qe, p.rb, p.re
                 );
-                i += 1;
-                if x.score == prev || x.max_off < far || i == MAX_BAND_TRY {
-                    break x;
+                if !has_rival(&s, seeds, &order[k + 1..]) {
+                    order[k] = 0; // 标记为没有延伸
+                    continue;
                 }
-                prev = x.score;
-            };
+                debug!("** Seed({k}) might lead to a different alignment even though it is contained. Extension will be performed.\n");
+            }
+            if out::debugging() {
+                let name = &refseq.contigs[ch.rid as usize].name;
+                let mut line = format!("** ---> Extending from seed({}) [{};{},{}] @ ", k, s.len, s.qbeg, s.rbeg).into_bytes();
+                line.extend_from_slice(name);
+                line.extend_from_slice(b" <---\n");
+                out::write(&line);
+            }
+            self.real = if k + 1 == ch.n && self.first_job[c] != NONE { self.first_job[c] } else { self.add_job(opt, l_query, c, k) };
+        }
+    }
+
+    /// 准备延伸第 c 条链按得分排的第 k 个种子
+    fn add_job(&mut self, opt: &MemOpt, l_query: i32, c: usize, k: usize) -> usize {
+        let ch = self.chains[c];
+        let s = self.seeds[ch.from + (self.orders[ch.from + k] as u32 as usize)];
+        let mut job = Job {
+            c, k, s, a: Region::default(), aw: [opt.w, opt.w], side: Side::Left, tries: 0, prev: -1, sc0: 0, queued: false,
+        };
+        job.a.rid = ch.rid;
+        if s.qbeg == 0 {
+            job.a.score = s.len * opt.a;
+            job.a.truesc = job.a.score;
+            job.a.qb = 0;
+            job.a.rb = s.rbeg;
+            begin_right(&mut job, l_query);
+        }
+        self.jobs.push(job);
+        self.jobs.len() - 1
+    }
+
+    /// 后面各条链得分最高的种子先算着
+    fn speculate(&mut self, opt: &MemOpt, l_query: i32) {
+        if out::debugging() {
+            return;
+        }
+        if self.ahead <= self.c {
+            self.ahead = self.c + 1;
+        }
+        while self.ahead < self.chains.len() && self.ahead <= self.c + AHEAD {
+            let c = self.ahead;
+            self.ahead += 1;
+            let n = self.chains[c].n;
+            if n > 0 {
+                self.first_job[c] = self.add_job(opt, l_query, c, n - 1);
+            }
+        }
+    }
+
+    /// 第 j 次延伸下一步要算的，追加查询和目标到 `seqs`
+    fn job_want(&mut self, j: usize, opt: &MemOpt, query: &[u8], seqs: &mut Vec<u8>) -> Want {
+        let l_query = query.len() as i32;
+        let job = &mut self.jobs[j];
+        let sp = self.spans_of[job.c];
+        let rseq = &self.rseq[sp.at..sp.at + (sp.hi - sp.lo) as usize];
+        let s = job.s;
+        let qf = seqs.len();
+        let want = if job.side == Side::Left {
+            job.aw[0] = opt.w << job.tries;
+            seqs.extend_from_slice(&query[..s.qbeg as usize]);
+            seqs[qf..].reverse();
+            let tf = seqs.len();
+            seqs.extend_from_slice(&rseq[..(s.rbeg - sp.lo) as usize]);
+            seqs[tf..].reverse();
+            Want {
+                query: qf, qlen: s.qbeg, target: tf, tlen: (seqs.len() - tf) as i32, w: job.aw[0], bonus: opt.pen_clip5,
+                h0: s.len * opt.a, give_up: give_up(job.tries, job.aw[0]),
+            }
+        } else {
+            assert!(job.side == Side::Right);
+            let qe = s.qbeg + s.len;
+            let re = s.rbeg + s.len as i64 - sp.lo;
+            job.aw[1] = opt.w << job.tries;
+            seqs.extend_from_slice(&query[qe as usize..]);
+            let tf = seqs.len();
+            seqs.extend_from_slice(&rseq[re as usize..]);
+            Want {
+                query: qf, qlen: l_query - qe, target: tf, tlen: (seqs.len() - tf) as i32, w: job.aw[1], bonus: opt.pen_clip3,
+                h0: job.sc0, give_up: give_up(job.tries, job.aw[1]),
+            }
+        };
+        if out::debugging() {
+            let (q, t) = (&seqs[want.query..want.target], &seqs[want.target..]);
+            if job.side == Side::Left {
+                debug_bases("*** Left ref:   ", t);
+                debug_bases("*** Left query: ", q);
+            } else {
+                debug_bases("*** Right ref:   ", t);
+                debug_bases("*** Right query: ", q);
+            }
+        }
+        want
+    }
+
+    /// 交回第 j 次延伸算出的结果
+    fn job_feed(&mut self, j: usize, opt: &MemOpt, l_query: i32, x: Extension) {
+        let sp = self.spans_of[self.jobs[j].c];
+        let job = &mut self.jobs[j];
+        job.queued = false;
+        let s = job.s;
+        if job.side == Side::Left {
+            debug!(
+                "*** Left extension: prev_score={}; score={}; bandwidth={}; max_off_diagonal_dist={}\n",
+                job.prev, x.score, job.aw[0], x.max_off
+            );
+            job.tries += 1;
+            if !(x.score == job.prev || x.max_off < far(job.aw[0]) || job.tries == MAX_BAND_TRY) {
+                job.prev = x.score;
+                return;
+            }
+            let a = &mut job.a;
             a.score = x.score;
             if x.gscore <= 0 || x.gscore <= a.score - opt.pen_clip5 {
                 a.qb = s.qbeg - x.qle;
@@ -247,70 +469,222 @@ pub fn extend_chain(
                 a.rb = s.rbeg - x.gtle as i64;
                 a.truesc = x.gscore;
             }
+            begin_right(job, l_query);
         } else {
-            a.score = seed_score;
-            a.truesc = seed_score;
-            a.qb = 0;
-            a.rb = s.rbeg;
-        }
-
-        let qe = s.qbeg + s.len;
-        if qe != l_query {
-            let re = s.rbeg + s.len as i64 - lo;
-            let sc0 = a.score;
-            let right_query = &query[qe as usize..];
-            let right_ref = &rseq[re as usize..(hi - lo) as usize];
-            let mut prev = sc0;
-            let mut i = 0;
-            let x = loop {
-                aw[1] = opt.w << i;
-                if out::debugging() {
-                    debug_bases("*** Right ref:   ", right_ref);
-                    debug_bases("*** Right query: ", right_query);
-                }
-                let far = (aw[1] >> 1) + (aw[1] >> 2);
-                // 偏得太远就要换更宽的带重来，这一次的结果用不上，调试时才打印。这时得分已经超过初值，
-                // 不会等于 prev；下一轮是最后一轮，也不再看 prev
-                let give_up = if i + 1 < MAX_BAND_TRY && !out::debugging() { far } else { i32::MAX };
-                let x = ksw::extend(ksw, opt, right_query, right_ref, aw[1], opt.pen_clip3, sc0, give_up);
-                debug!(
-                    "*** Right extension: prev_score={}; score={}; bandwidth={}; max_off_diagonal_dist={}\n",
-                    prev, x.score, aw[1], x.max_off
-                );
-                i += 1;
-                if x.score == prev || x.max_off < far || i == MAX_BAND_TRY {
-                    break x;
-                }
-                prev = x.score;
-            };
+            assert!(job.side == Side::Right);
+            debug!(
+                "*** Right extension: prev_score={}; score={}; bandwidth={}; max_off_diagonal_dist={}\n",
+                job.prev, x.score, job.aw[1], x.max_off
+            );
+            job.tries += 1;
+            if !(x.score == job.prev || x.max_off < far(job.aw[1]) || job.tries == MAX_BAND_TRY) {
+                job.prev = x.score;
+                return;
+            }
+            let qe = s.qbeg + s.len;
+            let re = s.rbeg + s.len as i64 - sp.lo;
+            let a = &mut job.a;
             a.score = x.score;
             if x.gscore <= 0 || x.gscore <= a.score - opt.pen_clip3 {
                 a.qe = qe + x.qle;
-                a.re = lo + re + x.tle as i64;
-                a.truesc += a.score - sc0;
+                a.re = sp.lo + re + x.tle as i64;
+                a.truesc += a.score - job.sc0;
             } else {
                 a.qe = l_query;
-                a.re = lo + re + x.gtle as i64;
-                a.truesc += x.gscore - sc0;
+                a.re = sp.lo + re + x.gtle as i64;
+                a.truesc += x.gscore - job.sc0;
             }
-        } else {
-            a.qe = l_query;
-            a.re = s.rbeg + s.len as i64;
+            job.side = Side::Done;
         }
+    }
+
+    /// 第 j 次延伸得到的区域定下来了
+    fn finish_seed(&mut self, j: usize) {
+        let job = self.jobs[j];
+        let ch = self.chains[job.c];
+        let seeds = &self.seeds[ch.from..ch.from + ch.n];
+        let mut a = job.a;
         debug!(
             "*** Added alignment region: [{},{}) <=> [{},{}); score={}; {{left,right}}_bandwidth={{{},{}}}\n",
-            a.qb, a.qe, a.rb, a.re, a.score, aw[0], aw[1]
+            a.qb, a.qe, a.rb, a.re, a.score, job.aw[0], job.aw[1]
         );
-
         for t in seeds {
             if t.qbeg >= a.qb && t.qbeg + t.len <= a.qe && t.rbeg >= a.rb && t.rbeg + t.len as i64 <= a.re {
                 a.seedcov += t.len;
             }
         }
-        a.w = aw[0].max(aw[1]);
-        a.seedlen0 = s.len;
-        a.frac_rep = frac_rep;
-        spans.push(a.rb, a.re);
-        regions.push(a);
+        a.w = job.aw[0].max(job.aw[1]);
+        a.seedlen0 = job.s.len;
+        a.frac_rep = ch.frac_rep;
+        self.spans.push(a.rb, a.re);
+        self.regions.push(a);
+    }
+}
+
+/// 向左延伸完（或者不用），开始向右
+fn begin_right(job: &mut Job, l_query: i32) {
+    let qe = job.s.qbeg + job.s.len;
+    if qe != l_query {
+        job.sc0 = job.a.score;
+        job.prev = job.sc0;
+        job.tries = 0;
+        job.side = Side::Right;
+    } else {
+        job.a.qe = l_query;
+        job.a.re = job.s.rbeg + job.s.len as i64;
+        job.side = Side::Done;
+    }
+}
+
+#[inline]
+fn far(w: i32) -> i32 {
+    (w >> 1) + (w >> 2)
+}
+
+/// 偏得太远就要换更宽的带重来，这一次的结果用不上，调试时才打印。这时得分已经超过初值，
+/// 不会等于 prev；下一轮是最后一轮，也不再看 prev
+fn give_up(tries: i32, w: i32) -> i32 {
+    if tries + 1 < MAX_BAND_TRY && !out::debugging() { far(w) } else { i32::MAX }
+}
+
+/// 一条 read 的各条链逐次延伸（调试时用，输出的次序与 C 相同）
+pub fn extend_read(opt: &MemOpt, refseq: &RefSeq, query: &[u8], walk: &mut Walk, ksw: &mut KswBuf, seqs: &mut Vec<u8>) {
+    let l_query = query.len() as i32;
+    while let Some(j) = walk.advance(opt, refseq, l_query) {
+        seqs.clear();
+        let x = walk.job_want(j, opt, query, seqs);
+        let (q, t) = (&seqs[x.query..x.query + x.qlen as usize], &seqs[x.target..x.target + x.tlen as usize]);
+        let got = ksw::extend(ksw, opt, q, t, x.w, x.bonus, x.h0, x.give_up);
+        walk.job_feed(j, opt, l_query, got);
+    }
+}
+
+/// 成批延伸用的内存
+pub struct Waves {
+    seqs: Vec<u8>,
+    asks: Vec<lanes::Ask>,
+    wants: Vec<Want>,
+    /// 哪条 read 的第几次延伸
+    owners: Vec<(u32, u32)>,
+    next: Vec<u32>,
+    order: Vec<u32>,
+    space: lanes::Space,
+}
+
+impl Waves {
+    pub fn new() -> Waves {
+        Waves {
+            seqs: Vec::new(),
+            asks: Vec::new(),
+            wants: Vec::new(),
+            owners: Vec::new(),
+            next: Vec::new(),
+            order: Vec::new(),
+            space: lanes::Space::new(),
+        }
+    }
+}
+
+/// 凑不满这么多次延伸时不成批算
+const FEW: usize = 16;
+
+fn answer(x: [i32; 6]) -> Extension {
+    Extension { score: x[0], qle: x[1], tle: x[2], gtle: x[3], gscore: x[4], max_off: x[5] }
+}
+
+/// 许多条 read 一起延伸的一轮：`pool` 里的每条 read 走到下一次要算的延伸，能成批的凑在一起算，结果交回。
+/// 走完了的 read 从 `pool` 移到 `done`。每条 read 的各次延伸次序不变，结果与逐条算相同。
+pub fn wave(
+    opt: &MemOpt,
+    refseq: &RefSeq,
+    queries: &[&[u8]],
+    walks: &mut [Walk],
+    pool: &mut Vec<u32>,
+    done: &mut Vec<u32>,
+    ksw: &mut KswBuf,
+    waves: &mut Waves,
+) {
+    let costs = wide::Costs { oe_del: opt.o_del + opt.e_del, e_del: opt.e_del, oe_ins: opt.o_ins + opt.e_ins, e_ins: opt.e_ins, zdrop: opt.zdrop };
+    let batched = ksw::plain(opt) && lanes::suits(opt.a, opt.b, costs);
+    let Waves { seqs, asks, wants, owners, next, order, space } = waves;
+    seqs.clear();
+    asks.clear();
+    wants.clear();
+    owners.clear();
+    next.clear();
+    for &r in pool.iter() {
+        let (walk, query) = (&mut walks[r as usize], queries[r as usize]);
+        let l_query = query.len() as i32;
+        'read: loop {
+            let Some(real) = walk.advance(opt, refseq, l_query) else {
+                done.push(r);
+                break;
+            };
+            walk.speculate(opt, l_query);
+            // 各个还没算完的延伸都交出下一步；能马上算的就地算
+            let mut j = walk.live;
+            while j < walk.jobs.len() {
+                if walk.jobs[j].side == Side::Done || walk.jobs[j].queued {
+                    if j == walk.live && walk.jobs[j].side == Side::Done {
+                        walk.live += 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                let from = seqs.len();
+                let x = walk.job_want(j, opt, query, seqs);
+                let (q, t) = (&seqs[x.query..x.query + x.qlen as usize], &seqs[x.target..x.target + x.tlen as usize]);
+                if let Some(got) = ksw::extend_diagonal(opt, q, t, x.w, x.h0) {
+                    seqs.truncate(from);
+                    walk.job_feed(j, opt, l_query, got);
+                    continue;
+                }
+                let w = ksw::narrowed(opt, x.qlen, x.w, x.bonus);
+                if batched && w >= 0 && lanes::fits(opt.a, opt.b, x.h0, x.qlen) {
+                    asks.push(lanes::Ask {
+                        query: x.query, qlen: x.qlen, target: x.target, tlen: x.tlen, h0: x.h0, w, bonus: x.bonus, give_up: x.give_up,
+                    });
+                    wants.push(x);
+                    owners.push((r, j as u32));
+                    walk.jobs[j].queued = true;
+                    j += 1;
+                    continue;
+                }
+                let got = ksw::extend_rest(ksw, opt, q, t, x.w, x.bonus, x.h0, x.give_up);
+                seqs.truncate(from);
+                walk.job_feed(j, opt, l_query, got);
+            }
+            if walk.jobs[real].side == Side::Done {
+                continue 'read;
+            }
+            next.push(r);
+            break;
+        }
+    }
+    std::mem::swap(pool, next);
+    if asks.len() < FEW {
+        for (k, x) in wants.iter().enumerate() {
+            let (q, t) = (&seqs[x.query..x.query + x.qlen as usize], &seqs[x.target..x.target + x.tlen as usize]);
+            let got = ksw::extend_rest(ksw, opt, q, t, x.w, x.bonus, x.h0, x.give_up);
+            let (r, j) = (owners[k].0 as usize, owners[k].1 as usize);
+            walks[r].job_feed(j, opt, queries[r].len() as i32, got);
+        }
+        return;
+    }
+    // 长度相近的放在一批
+    order.clear();
+    order.extend(0..asks.len() as u32);
+    order.sort_unstable_by_key(|&k| asks[k as usize].qlen);
+    let mut batch = [asks[0]; lanes::LANES];
+    let mut got = [[0i32; 6]; lanes::LANES];
+    for chunk in order.chunks(lanes::LANES) {
+        for (l, &k) in chunk.iter().enumerate() {
+            batch[l] = asks[k as usize];
+        }
+        lanes::extend(space, seqs, &batch[..chunk.len()], opt.a, opt.b, costs, &mut got[..chunk.len()]);
+        for (l, &k) in chunk.iter().enumerate() {
+            let (r, j) = (owners[k as usize].0 as usize, owners[k as usize].1 as usize);
+            walks[r].job_feed(j, opt, queries[r].len() as i32, answer(got[l]));
+        }
     }
 }

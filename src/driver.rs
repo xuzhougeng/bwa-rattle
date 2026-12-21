@@ -12,7 +12,8 @@ use crate::pair::{self, InsertSize, Place};
 use crate::region::{self, Patching, Region};
 use crate::sam::{self, Target};
 use crate::sched;
-use crate::scratch::Scratch;
+use crate::extend::Walk;
+use crate::scratch::{AlignBuf, Scratch};
 use crate::seqio::{self, Batch, Read, Reader};
 
 pub struct Job<'a> {
@@ -35,23 +36,27 @@ struct Work {
     sam: Vec<u8>,
 }
 
-/// mem_align1_core：一条 read 的全部比对区域
+/// mem_align1_core 的前一半：种子连成链、筛过，准备好第 k 条 read 的 `walk`。
 /// 种子已经在 `scratch.located` 里，是其中第 i 条。
-fn align_read(opt: &MemOpt, index: &Index, seq: &[u8], i: usize, scratch: &mut Scratch) -> Vec<Region> {
+fn chain_read(opt: &MemOpt, index: &Index, seq: &[u8], i: usize, scratch: &mut Scratch, k: usize) {
     let refseq = &index.refseq;
-    let Scratch { located, chain: chains, align, .. } = scratch;
+    let Scratch { located, chain: chains, align, walks, .. } = scratch;
     chain::build(opt, refseq, seq, located, i, chains);
     chain::filter(opt, chains);
     extend::filter_seeds(opt, refseq, seq, chains, align);
     if out::debugging() {
         chain::print(refseq, chains);
     }
-    let mut regions = Vec::new();
-    for (i, c) in chains.chains.iter().enumerate() {
-        debug!("* ---> Processing chain({i}) <---\n");
-        let seeds = &chains.seeds[c.from..c.from + c.n];
-        extend::extend_chain(opt, refseq, seq, c.rid, c.frac_rep, seeds, align, &mut regions);
+    if walks.len() <= k {
+        walks.resize_with(k + 1, Walk::new);
     }
+    walks[k].start(opt, refseq, seq.len() as i32, chains);
+}
+
+/// mem_align1_core 的后一半：延伸完的区域去重
+fn finish_read(opt: &MemOpt, index: &Index, seq: &[u8], mut regions: Vec<Region>, scratch: &mut Scratch) -> Vec<Region> {
+    let refseq = &index.refseq;
+    let align = &mut scratch.align;
     region::dedup(opt, Some(Patching { refseq, query: seq, buf: align }), &mut regions);
     if out::debugging() {
         debug!("* {} chains remain after removing duplicated chains\n", regions.len());
@@ -73,6 +78,12 @@ fn debug_name(before: &str, name: &[u8], after: &str) {
         out::write(&line);
     }
 }
+
+/// 一起延伸的一组最多多少条 read、多少碱基
+const WAVE_READS: usize = 256;
+const WAVE_BASES: usize = 40000;
+/// 一起延伸的 read 保持多少条
+const POOL: usize = 128;
 
 /// 把一批 read 分组，返回各组的起点和最后的终点。一组最多 `most` 条，碱基数到了 `bases` 就不再加；
 /// 组太大则各线程的活不匀。`paired` 时不拆开一对
@@ -136,15 +147,53 @@ fn process(job: &Job, opt: &MemOpt, reads: &[Read], done: i64, scratch: &mut [Sc
     let mut work: Vec<Work> = Vec::new();
     work.resize_with(reads.len(), Work::default);
 
-    sched::for_each_group(scratch, &mut work, &groups(reads, 256, 40000, false), |scratch, from, w| {
+    // 种子按小组找；链的延伸按大组一起走，凑满成批算的延伸
+    let (most, bases) = if out::debugging() { (256, 40000) } else { (WAVE_READS, WAVE_BASES) };
+    sched::for_each_group(scratch, &mut work, &groups(reads, most, bases, false), |scratch, from, w| {
         let group = &reads[from..from + w.len()];
         let seqs: Vec<&[u8]> = group.iter().map(|s| s.seq).collect();
-        scratch.located.find(opt, &index.fm, &index.refseq, &seqs);
-        for (k, (s, w)) in group.iter().zip(w).enumerate() {
-            let after = if !paired { "' <=====\n" } else if (from + k) & 1 == 0 { "'/1 <=====\n" } else { "'/2 <=====\n" };
-            debug_name("=====> Processing read '", s.name, after);
-            w.regions = align_read(opt, index, s.seq, k, scratch);
-            w.place = pair::place(opt, &w.regions);
+        if out::debugging() {
+            scratch.located.find(opt, &index.fm, &index.refseq, &seqs);
+            // 逐条走完，调试输出的次序与 C 相同
+            for (k, (s, w)) in group.iter().zip(w).enumerate() {
+                let after = if !paired { "' <=====\n" } else if (from + k) & 1 == 0 { "'/1 <=====\n" } else { "'/2 <=====\n" };
+                debug_name("=====> Processing read '", s.name, after);
+                chain_read(opt, index, s.seq, k, scratch, 0);
+                let Scratch { align, walks, .. } = scratch;
+                let AlignBuf { ksw, seqs, .. } = align;
+                extend::extend_read(opt, &index.refseq, s.seq, &mut walks[0], ksw, seqs);
+                let regions = walks[0].take_regions();
+                w.regions = finish_read(opt, index, s.seq, regions, scratch);
+                w.place = pair::place(opt, &w.regions);
+            }
+            return;
+        }
+        // 池里保持一些正在延伸的 read，走完一条就从后面补进来，每一轮都凑得满
+        let small = groups(group, 256, 40000, false);
+        let (mut pool, mut done) = (Vec::new(), Vec::new());
+        let mut next = 0;
+        loop {
+            while pool.len() < POOL && next + 1 < small.len() {
+                let (a, b) = (small[next], small[next + 1]);
+                next += 1;
+                scratch.located.find(opt, &index.fm, &index.refseq, &seqs[a..b]);
+                for k in a..b {
+                    chain_read(opt, index, group[k].seq, k - a, scratch, k);
+                    pool.push(k as u32);
+                }
+            }
+            if pool.is_empty() {
+                break;
+            }
+            let Scratch { align, walks, waves, .. } = scratch;
+            extend::wave(opt, &index.refseq, &seqs, walks, &mut pool, &mut done, &mut align.ksw, waves);
+            for &k in done.iter() {
+                let k = k as usize;
+                let regions = scratch.walks[k].take_regions();
+                w[k].regions = finish_read(opt, index, group[k].seq, regions, scratch);
+                w[k].place = pair::place(opt, &w[k].regions);
+            }
+            done.clear();
         }
     });
     if paired {
