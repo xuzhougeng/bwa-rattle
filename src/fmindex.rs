@@ -31,7 +31,7 @@ const DENSE: u64 = u64::from_le_bytes(*b"BWARTSA1");
 const CHUNK: usize = 1 << 17;
 
 /// 从文件第 `at` 字节起读满 `to`，它的元素是整数。`slack` 是末尾允许缺的字节数（.bwt 以 u32 计长），缺的补 0
-fn read_words<T>(file: &File, at: usize, to: &mut [MaybeUninit<T>], slack: usize) {
+pub fn read_words<T>(file: &File, at: usize, to: &mut [MaybeUninit<T>], slack: usize) {
     let n = to.len() * std::mem::size_of::<T>();
     let start = to.as_mut_ptr() as *mut u8;
     let mut got = 0;

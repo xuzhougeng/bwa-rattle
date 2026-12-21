@@ -3,10 +3,17 @@
 //! 坐标约定与 bwa 相同：[0, l_pac) 是正链，[l_pac, 2*l_pac) 是反向互补链。
 
 use std::collections::HashMap;
+use std::fs::File;
 
 use crate::bases;
 use crate::cnum::{at, is_space, strtol};
+use crate::fmindex;
+use crate::hugepage;
 use crate::out;
+use crate::sched;
+
+/// 几个线程一起读 .pac 时，一次读多少字节
+const PART: usize = 1 << 20;
 
 pub struct Contig {
     pub offset: i64,
@@ -63,7 +70,7 @@ fn read_text(path: &str) -> Vec<u8> {
 
 impl RefSeq {
     /// 读 .ann、.amb、.pac，以及可能存在的 .alt
-    pub fn load(prefix: &str) -> RefSeq {
+    pub fn load(prefix: &str, n_threads: usize) -> RefSeq {
         let path = format!("{prefix}.ann");
         let text = read_text(&path);
         let mut scan = Scanner { text: &text, pos: 0, file: &path };
@@ -105,15 +112,19 @@ impl RefSeq {
         refseq.load_alt(&format!("{prefix}.alt"));
 
         let path = format!("{prefix}.pac");
-        let mut pac = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
+        let file = match File::open(&path) {
+            Ok(file) => file,
             Err(e) => out::fatal(&format!("[bns_restore_core] fail to open file '{path}' : {e}")),
         };
         let size = (l_pac / 4 + 1) as usize;
-        if pac.len() < size {
-            out::fatal("[fread] Unexpected end of file");
-        }
-        pac.truncate(size);
+        let mut pac: Vec<u8> = hugepage::with_capacity(size);
+        let mut parts: Vec<_> = pac.spare_capacity_mut()[..size].chunks_mut(PART).enumerate().collect();
+        sched::for_each(&mut vec![(); n_threads.clamp(1, parts.len())], &mut parts, 1, |_, _, part| {
+            let (i, to) = &mut part[0];
+            fmindex::read_words(&file, *i * PART, &mut to[..], 0);
+        });
+        drop(parts);
+        unsafe { pac.set_len(size) };
         refseq.pac = pac;
         refseq
     }

@@ -69,7 +69,7 @@ for id in $sel; do
 done >"$todo"
 note "$(wc -l <"$todo" | tr -d ' ') cases to generate ($jobs at a time)"
 rc=0
-xargs -n 1 -P "$jobs" "$0" --worker <"$todo" || rc=1
+[ ! -s "$todo" ] || xargs -n 1 -P "$jobs" "$0" --worker <"$todo" || rc=1 # GNU xargs 没有输入时也会运行一次
 rm -f "${todo:?}"
 [ $rc = 0 ] || die "some golden cases failed"
 

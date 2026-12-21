@@ -2,6 +2,7 @@
 /ref/
 # 下载与生成的语料、索引
 /data/
+/data-hg38/
 # 构建产物
 /build/
 # build_ref_bwa_mem3.sh 装的编译工具链

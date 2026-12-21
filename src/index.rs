@@ -3,6 +3,7 @@
 use std::fs::File;
 
 use crate::fmindex::FmIndex;
+use crate::hugepage;
 use crate::out;
 use crate::refseq::RefSeq;
 
@@ -34,7 +35,8 @@ impl Index {
     pub fn load(hint: &[u8], n_threads: usize, min_seed_len: i32) -> Option<Index> {
         let prefix = locate(hint)?;
         let fm = FmIndex::load(&prefix, n_threads, true, min_seed_len.max(1) as usize);
-        let refseq = RefSeq::load(&prefix);
+        let refseq = RefSeq::load(&prefix, n_threads);
+        hugepage::settle();
         if out::verbose() >= 3 {
             let n = refseq.contigs.iter().filter(|c| c.is_alt).count();
             eprintln!("[M::bwa_idx_load_from_disk] read {n} ALT contigs");

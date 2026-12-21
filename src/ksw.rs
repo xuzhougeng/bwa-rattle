@@ -42,7 +42,7 @@ pub struct KswBuf {
     bytes: Rows<u8x32>,
     words: Rows<i16x16>,
     flock: flock::Space,
-    scout: Scout,
+    pub scout: Scout,
 }
 
 /// 向量化延伸和全局比对的两行得分和几行草稿
@@ -196,17 +196,22 @@ pub fn course(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8], w: i3
     if !plain(opt) {
         return Course::Unknown;
     }
-    // 更远的行到不了
-    let target = &target[..target.len().min(query.len() + w as usize + 1)];
+    let target = within_reach(opt, query, target, w, end_bonus);
     buf.scout.course(scout_costs(opt), query, target, h0, opt.zdrop, end_bonus)
 }
 
-fn scout_costs(opt: &MemOpt) -> scout::Costs {
+/// 目标里延伸能走到的部分：带宽 `w` 使更远的行到不了
+pub fn within_reach<'a>(opt: &MemOpt, query: &[u8], target: &'a [u8], w: i32, end_bonus: i32) -> &'a [u8] {
+    let w = narrowed(opt, query.len() as i32, w, end_bonus);
+    &target[..target.len().min(query.len() + w as usize + 1)]
+}
+
+pub fn scout_costs(opt: &MemOpt) -> scout::Costs {
     scout::Costs { a: opt.a, b: opt.b, open: opt.o_del.min(opt.o_ins), extend: opt.e_del.min(opt.e_ins) }
 }
 
 /// 得分矩阵是不是匹配 a、错配 -b、遇到 N 为 -1
-fn plain(opt: &MemOpt) -> bool {
+pub fn plain(opt: &MemOpt) -> bool {
     opt.mat[..25].iter().enumerate().all(|(i, &s)| {
         let (x, y) = (i / 5, i % 5);
         s as i32 == if x == 4 || y == 4 { -1 } else if x == y { opt.a } else { -opt.b }
@@ -538,7 +543,7 @@ pub fn global(
 /// 没选中的只会更低，所以带再宽，得分和路径也不变。
 ///
 /// 两条序列长度差 D，走到这个范围以外 d 格的比对，两个方向的空位都有，长度至少是 d 和 D + d，匹配最多 较短的长度 - d 个。
-fn global_band(opt: &MemOpt, qlen: usize, tlen: usize, score: i32) -> Option<i32> {
+pub fn global_band(opt: &MemOpt, qlen: usize, tlen: usize, score: i32) -> Option<i32> {
     let costs = [opt.a, opt.o_del, opt.e_del, opt.o_ins, opt.e_ins];
     if costs.iter().any(|&c| c < 0 || c > 1000) || qlen.max(tlen) > 1 << 17 || score < -(1 << 29) {
         return None;

@@ -1,0 +1,6 @@
+# 人类全基因组的用例，格式同 bench.tsv，数据由 scripts/make_hg38.sh 准备：
+#   DATA_DIR=data-hg38 scripts/bench.sh -f tests/hg38.tsv -g -L -e ...
+# -K 取 100000000，与 minibwa map 的默认批大小相同，也是全基因组流程里常用的值。
+hg_pe150	mem -t @T@ -K 100000000 idx/hg38 reads/hg_pe150_1.fq reads/hg_pe150_2.fq	map -t @T@ idx/hg38 reads/hg_pe150_1.fq reads/hg_pe150_2.fq
+hg_se250	mem -t @T@ -K 100000000 idx/hg38 reads/hg_se250.fq	map -t @T@ idx/hg38 reads/hg_se250.fq
+hg_ont	mem -t @T@ -K 100000000 -x ont2d idx/hg38 reads/hg_ont.fq	-

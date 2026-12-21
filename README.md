@@ -15,14 +15,16 @@ scripts/make_golden.sh       # 建索引，生成标准答案 golden/
 scripts/build_rattle.sh      # Rattle 实现 → build/bwa-rattle/bwa（--dev：不优化，→ build/bwa-rattle-dev/bwa）
 scripts/test_kernels.sh      # 随机对拍：优化过的计算内核与照搬 C 的实现
 scripts/compare.sh build/bwa-rattle/bwa     # 逐字节比较；-q 只跑最小语料
+scripts/fuzz.sh build/bwa-rattle/bwa        # 随机模拟成批的 reads，再逐字节比较；-s 换种子，-c 批数
 scripts/bench.sh build/ref-bwa/bwa build/bwa-rattle/bwa
 scripts/build_ref_bwa_mem2.sh -i    # 可选：计时对照用的 bwa-mem2 和它的索引，用法见 bench.sh 开头
 scripts/build_ref_bwa_mem3.sh       # 可选：计时对照用的 bwa-mem3，共用 bwa-mem2 的索引
+scripts/build_ref_minibwa.sh -i     # 可选：计时对照用的 minibwa 和它的索引；算法不同，输出本来就不一样
 scripts/selftest.sh          # 验收设施自身的检查
 ```
 
 `build_rattle.sh` 只能在 x86-64 Linux 上运行，需要已构建好的 Rattle 编译器和标准库（默认在 `/data/bwa-rattle`，
-用环境变量 `RATTLE_HOME` 改），以及带静态 libc 的 C 编译器（输入写成 `<命令` 时要调用 libc 的 `popen`，索引用大页要调用 `madvise`）。
+用环境变量 `RATTLE_HOME` 改），以及带静态 libc 的 C 编译器（输入写成 `<命令` 时要调用 libc 的 `popen`，索引用大页要调用 `madvise` 等）。
 其余脚本不需要 Rattle。
 
 每个脚本开头有完整用法。`compare.sh` 退出码：0 全过，1 有失败，2 环境或用法错误。
@@ -52,7 +54,8 @@ scripts/selftest.sh          # 验收设施自身的检查
 - 对 bwa 和 bwa-mem2，四个用例、两种线程数都更快。
 - 对 bwa-mem3，长读段更快；E. coli 短读段带 `.dsa` 时略快，不带时略慢；chr21 短读段更慢，单线程带 `.dsa` 时慢约 1.4 倍，不带时慢约 1.7 倍。
 - `.dsa` 是可选的更密后缀数组，见下一节；不带它的那一列用的是与 bwa 完全相同的索引文件。
-- 8 线程的短读段用例只跑 0.3–1.5 秒，百分之几的差别不可靠。用例都是小基因组，人类全基因组上没有测过。
+- 8 线程的短读段用例只跑 0.3–1.5 秒，百分之几的差别不可靠。人类全基因组的结果见后面“人类全基因组”一节。
+- 这两张表是修复“延伸侦察上界”之前的版本（38e7f25）测的，修复后还没有在 chr21 上重测；人类全基因组的数字是修复后的版本测的。
 
 测量条件（2026-12-20）：`scripts/bench.sh -t "1 8" -r 3 -m`，五个程序在同一用例内交替运行，取 3 次里最快的墙钟时间，开始前 1 分钟负载 0.86；
 Xeon Platinum 8163 2.5 GHz（12 核 24 线程，有 AVX-512 但没有 VBMI），Linux 5.4 x86-64，机器上另有常驻服务。
@@ -70,6 +73,58 @@ build/bwa-rattle/bwa dense-sa data/idx/chr21      # 写 data/idx/chr21.dsa；-i 
 `mem` 启动时发现 `<idxbase>.dsa` 就用，没有或与索引不符（这时有警告）则用 `.sa`，输出相同。
 间隔为 8 时文件约是参考长度的 1.2 倍（chr21 47 MB，单线程约 10 秒生成；E. coli 4.6 MB，0.4 秒）。基准 bwa 不认识也不受影响。
 
+## 人类全基因组（可选）
+
+需要约 60 GB 磁盘。先自备 GRCh38 no-alt analysis set 和 bwa 建的索引（放法见 `scripts/make_hg38.sh` 开头），然后：
+
+```bash
+scripts/make_hg38.sh         # 模拟 reads，核对 hg38.sha256；准备 bwa-mem2/bwa-mem3、minibwa 的索引和 .dsa
+DATA_DIR=data-hg38 scripts/bench.sh -f tests/hg38.tsv -g -L -e build/ref-bwa/bwa build/bwa-rattle/bwa build/bwa-rattle/bwa==data-hg38/idx-dsa
+```
+
+- bwa-mem2 自己给人类基因组建索引要几十 GB 内存。`scripts/convert_index.sh` 改从 bwa 的索引转换，结果逐字节相同（`-c` 自检）。
+- `-g` 让同一时刻只有一个程序加载索引，并在可用内存过低时结束它；`-L` 分开报告加载和比对的时间；`-e` 评估准确率。
+- 准确率：reads 由 `simtool sim -T` 生成，名字里有真实位置。主比对的序列和链都对，且与真实区间的交集超过并集的 10%，才算正确
+  （与 minimap2 的 `paftools.js mapeval` 默认标准相同），对所有程序用同一标准。`simtool eval` 按 MAPQ 从高到低列出已比对数和错误数。
+
+### 结果
+
+墙钟时间，单位秒，写成“1 线程 / 8 线程”。计时时核对了“本实现”两列的输出与 bwa 相同。
+
+| 用例 | 数据 | bwa 0.7.19 | bwa-mem2 2.3 | bwa-mem3 0.19.0 | minibwa 0.7 | 本实现 | 本实现 + `.dsa` |
+|---|---|---|---|---|---|---|---|
+| `hg_pe150` | 100 万对 150 bp | 1169.7 / 142.6 | 548.3 / 79.3 | 154.4 / 30.1 | 212.8 / 42.0 | 261.5 / 34.1 | 208.1 / 27.8 |
+| `hg_se250` | 20 万条 250 bp 单端 | 262.5 / 35.0 | 132.1 / 28.5 | 51.5 / 16.5 | 64.1 / 21.3 | 59.8 / 8.4 | 50.5 / 7.4 |
+| `hg_ont` | 2000 条长读段，`-x ont2d` | 403.6 / 54.5 | 448.0 / 139.6 | 114.0 / 32.9 | — | 93.2 / 12.9 | 78.3 / 11.5 |
+
+去掉加载索引之后的比对时间（墙钟时间减去只比对一条 read 时的墙钟时间），同样是“1 线程 / 8 线程”：
+
+| 用例 | bwa | bwa-mem2 | bwa-mem3 | minibwa | 本实现 | 本实现 + `.dsa` |
+|---|---|---|---|---|---|---|
+| `hg_pe150` | 1166.2 / 138.8 | 514.8 / 63.6 | 129.2 / 17.5 | 196.8 / 28.0 | 256.1 / 32.8 | 197.7 / 26.2 |
+| `hg_se250` | 259.0 / 31.5 | 110.0 / 15.3 | 26.5 / 3.9 | 49.3 / 6.8 | 54.6 / 7.2 | 43.8 / 5.8 |
+| `hg_ont` | 400.0 / 50.9 | 431.8 / 119.8 | 82.8 / 20.6 | — | 87.9 / 11.5 | 71.6 / 9.8 |
+
+`hg_pe150` 的加载时间（秒，1 线程 / 8 线程）和 8 线程峰值内存（MB）：
+
+| | bwa | bwa-mem2 | bwa-mem3 | minibwa | 本实现 | 本实现 + `.dsa` |
+|---|---|---|---|---|---|---|
+| 加载 | 3.5 / 3.8 | 33.5 / 15.7 | 25.2 / 12.7 | 16.0 / 14.1 | 5.3 / 1.3 | 10.4 / 1.6 |
+| 峰值内存 | 6382 | 18982 | 11466 | 8743 | 6411 | 9186 |
+
+怎么读这几张表：
+
+- 对 bwa 和 bwa-mem2，三个用例、两种线程数都更快。
+- 对 bwa-mem3，长读段更快；短读段的比对本身它更快，单线程时比“本实现 + `.dsa`”快约 1.5 倍（双端）和 1.7 倍（单端）。
+  8 线程墙钟时间本实现领先，靠的是加载：bwa-mem3 用多个线程加载索引也要约 13 秒。reads 多到几亿对时加载可以忽略，那时短读段 bwa-mem3 更快。
+- minibwa 的算法不同，输出本来就和 bwa 不一样。比对时间上，带 `.dsa` 时双端与它持平、单端快约 10%，不带 `.dsa` 时双端慢约 30%。它不用于这类长读段，没有跑 `hg_ont`。
+- 准确率：bwa、bwa-mem2、bwa-mem3 和本实现的评估结果完全相同。minibwa 的 MAPQ 刻度不同，总错误数略多：
+  `hg_pe150` 200 万条 reads 中 35008 条对 32705 条，`hg_se250` 20 万条中 4108 条对 4038 条。
+
+测量条件（2026-12-20）：`scripts/bench.sh -f tests/hg38.tsv -g -L -e -m`，8 线程取 3 次里最快的，1 线程只跑 1 次；
+`-g` 让程序依次运行而不交替。机器、编译器同上一节，bwa-mem2 和 bwa-mem3 用转换来的索引，minibwa 用 `index -l` 建的索引。
+计时期间机器上另有别人的进程间断占用 0.3–1.6 个核；单线程只跑了 1 次，几个百分点的差别不可靠。
+
 ## 致谢
 
 算法和行为都来自 [lh3/bwa](https://github.com/lh3/bwa)（GPLv3）。提速时读过 [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) 和
@@ -81,12 +136,13 @@ bwa-mem3（都是 MIT 许可）的源码和更新记录，从后者得到几个�
 | 路径 | 内容 |
 |---|---|
 | `tests/cases.tsv` | 用例清单，比较与标准答案的唯一来源 |
-| `tests/bench.tsv` | 计时用例 |
-| `tests/etc/` | `-H` 用的头文件、`.alt` 文件 |
+| `tests/bench.tsv`、`tests/hg38.tsv` | 计时用例 |
+| `tests/etc/` | `-H` 用的头文件、`.alt` 文件、出过错的 reads |
 | `tests/manifests/` | 语料、索引、标准答案的 sha256；后两者按平台分文件 |
 | `tools/runcase.c` | 固定 argv[0] 启动程序、限时、记录耗时与内存 |
-| `tools/simtool.c` | 纯整数运算的 reads 模拟器，跨平台结果相同 |
-| `data/ build/ golden/ work/` | 生成物，不进 git |
+| `tools/simtool.c` | 纯整数运算的 reads 模拟器，跨平台结果相同；按真实位置评估准确率 |
+| `tools/bwt2mem2.c` | 把 bwa 的索引转换成 bwa-mem2/bwa-mem3 的格式 |
+| `data/ data-hg38/ build/ golden/ work/` | 生成物，不进 git |
 
 ## 约定
 
@@ -95,4 +151,6 @@ bwa-mem3（都是 MIT 许可）的源码和更新记录，从后者得到几个�
 - **`-v 4`**：bwa 会往 stdout 打调试信息，对应 `debug` 标签的 3 个用例；不打算复刻时用 `compare.sh -x debug` 跳过。
 - **标准答案以 x86-64 Linux + gcc 为准**。换平台后比较两份清单即可看出差异：
   `diff tests/manifests/golden.Linux-x86_64.sha256 tests/manifests/golden.Darwin-arm64.sha256`
+- **改计算内核**：省掉部分计算的捷径都靠一个上界。`test_kernels.sh` 除了比结果，还直接算出上界所说的那类路径的最高分来核对；
+  新加捷径时照样加一项，然后用 `fuzz.sh` 跑足够多的 reads。只比结果不够：有过一个错误，几万对 reads 才碰到一次。
 - **加用例**：在 `cases.tsv` 加一行，再跑 `make_golden.sh`（只补缺的）。改语料要 `make_reads.sh -u` 更新清单。

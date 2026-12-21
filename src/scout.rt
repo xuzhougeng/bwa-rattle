@@ -48,6 +48,7 @@ pub struct Found {
     pub qb: i32,
 }
 
+#[derive(Clone, Copy)]
 pub enum Verdict {
     /// 得分低于下限
     Below,
@@ -98,7 +99,8 @@ impl Strip {
 pub enum Course {
     /// 最优路径就在主对角线上：score、终点（两边相同）、gscore
     Straight([i32; 3]),
-    /// 走出主对角线两边各 BAND 格的路径，在每一行都不超过到那一行为止的最高分加这个数（是负数）
+    /// 走出主对角线两边各 BAND 格的路径改变不了最高分。没有走到 `Scout::reach` 以外的，在每一行都不超过到那一行为止的
+    /// 最高分加这个数（是负数）；走到了的只保证低于那个最高分，并且在最后一列上不影响 gscore
     Banded(i32),
     Unknown,
 }
@@ -123,6 +125,8 @@ pub struct Scout {
     pub lines: (i32, i32),
     /// 延伸的目标，末尾有余量
     target: Vec<u8>,
+    /// 上一次 `course` 看了主对角线两边各多少条
+    pub reach: i32,
     /// 主对角线上每一串匹配从哪里开始，当时的得分和最高分
     runs: Vec<(u32, i32, i32)>,
 }
@@ -195,6 +199,7 @@ impl Scout {
             strips: Vec::new(),
             lines: (0, 0),
             target: Vec::new(),
+            reach: 0,
             runs: Vec::new(),
         }
     }
@@ -304,14 +309,17 @@ impl Scout {
     /// 设 M 是主对角线走到当前为止的最高分。离开主对角线以后的各段，每段扣 open，再按总距离扣 extend；命中数给出
     /// 每条对角线上 a*命中数 - hop 的上界 W。只要任何一组对角线的 W 之和不超过 extend * 其中最远的距离，主对角线
     /// 以外的格子就都不超过 M，不会改变最高分。还要确认：
-    ///   - 绕开一段再回到主对角线的，至少扣 open + 2 * extend，也不超过 M；
+    ///   - 绕开一段再回到主对角线的，也不超过 M。绕到第 d 条再回来，总距离是 2d，在外面得的分是 W 之和，所以回来时
+    ///     比 M 少 open + detour，detour = 2 * extend * d - W 之和。上一条只保证 W 之和不超过 extend * d，
+    ///     所以 detour 可能只有 extend；没有能抵消路程的对角线时，它才至少是 2 * extend；
     ///   - 最后一列上，主对角线以外的格子不超过 M - bonus，也就不影响 gscore；
     ///   - 最后一次更新以前，不会因为比最高分低了 zdrop 而停下。
     ///
     /// 到过第 d 条对角线的路径比一路匹配至少少得 open + extend * d 分。主对角线自己丢的分不比这多时，这条对角线
-    /// 就不必看，所以只看两边各 `reach` 条。
+    /// 就不必看，所以只看两边各 `reach` 条：更远的严格低于 M，在最后一列上不超过 `most`。
     ///
     /// 走出窄带的路径：它在主对角线上的各段之和不超过 M + over（每次回来扣 open），别处的各段之和与上面一样算。
+    /// 这个和可以比 M 高，所以再次回来时要从它自己的最高分扣，而不是从 M 扣。
     pub fn course(&mut self, costs: Costs, query: &[u8], target: &[u8], h0: i32, zdrop: i32, bonus: i32) -> Course {
         let Costs { a, b, open, extend } = costs;
         let qlen = query.len();
@@ -321,11 +329,13 @@ impl Scout {
         }
         let (q, t) = (self.query.as_ptr(), self.target.as_ptr());
 
-        // 先走主对角线。around 是绕回来的最高分，apart 是它不算延长罚分的上界，over 是 apart 最多比 M 高多少，
-        // loss 是 M 最多比一路匹配少多少
+        // 先走主对角线。around 是绕回来的最高分，按 detour 是 extend 和 2 * extend 各算一份；apart 是它不算延长罚分的上界，
+        // over 是 apart 最多比 M 高多少；loss 是 M 最多比一路匹配少多少
         let (mut at, mut max, mut max_at) = (h0, h0, 0usize);
-        let mut around = h0 - open - 2 * extend;
+        let mut around = [h0 - open - extend, h0 - open - 2 * extend];
+        let mut passed = [false; 2]; // around 有没有超过 M
         let mut apart = h0 - open;
+        let mut peak = h0; // M 和 apart 到过的最高分
         let (mut over, mut loss) = (0i32, 0i32);
         let (mut lost, mut straight) = (false, true);
         let mut j = 0usize;
@@ -342,21 +352,26 @@ impl Scout {
                 off &= off - 1;
                 let run = (x - start) as i32 * a;
                 at += run;
-                around += run;
+                around = [around[0] + run, around[1] + run];
                 apart += run;
                 if at > max {
                     if lost { straight = false; }
                     max = at;
                     max_at = x;
                 }
-                if around > max { straight = false; }
+                passed = [passed[0] | (around[0] > max), passed[1] | (around[1] > max)];
                 over = higher(over, apart - max);
-                if x == qlen { break; }
+                peak = higher(peak, higher(max, apart));
+                if x == qlen {
+                    // 最后一串匹配没有到 M 时，这里才是最多的
+                    loss = higher(loss, h0 + x as i32 * a - max);
+                    break;
+                }
                 at -= b;
                 if at <= 0 { at = DEAD; }
                 if zdrop > 0 && max - at > zdrop { lost = true; }
-                around = higher(around - b, max - open - 2 * extend);
-                apart = higher(apart - b, max - open);
+                around = [higher(around[0] - b, max - open - extend), higher(around[1] - b, max - open - 2 * extend)];
+                apart = higher(apart - b, peak - open);
                 start = x + 1;
                 loss = higher(loss, h0 + start as i32 * a - max);
                 self.runs.push((start as u32, at, max));
@@ -365,11 +380,12 @@ impl Scout {
             j += 32;
         }
         let limit = max - bonus;
-        if at > limit && lost || around > higher(at, limit) { straight = false; }
+        if at > limit && lost { straight = false; }
         // 主对角线以外的格子在最后一列上不超过它就没有影响
         let most = higher(limit, at - 1);
         let reach = higher(loss - open, h0 + qlen as i32 * a - most - open - 1) / extend;
         let reach = lower(reach, n as i32);
+        self.reach = reach;
 
         let slack = a * (self.k as i32 - 1);
         let hop = open - slack;
@@ -422,6 +438,7 @@ impl Scout {
         }
         // beyond：到过窄带以外的路径，离开主对角线以后最多得多少分
         let mut beyond = if reach > BAND { -extend * (BAND + 1) } else { DEAD };
+        let mut detour = 2 * extend;
         let mut s = 0usize;
         while s <= count {
             let far = if s < count { strong[s].0 } else { BAND + 1 };
@@ -430,12 +447,16 @@ impl Scout {
                 if strong[o].0 <= far { within += strong[o].1; }
                 o += 1;
             }
-            if s < count && within > extend * far { straight = false; }
+            if s < count {
+                if within > extend * far { straight = false; }
+                detour = lower(detour, 2 * extend * far - within);
+            }
             if far > BAND && reach > BAND { beyond = higher(beyond, within - extend * far); }
             s += 1;
         }
         let banded = if over + beyond < 0 { Course::Banded(over + beyond) } else { Course::Unknown };
-        if !straight { return banded; }
+        let which = (detour >= 2 * extend) as usize;
+        if !straight || passed[which] || around[which] > higher(at, limit) { return banded; }
 
         // 最后一列：第 d 条对角线上从第 j 列（第 i 行）起、以最后一列结尾的一段得 tail 分，它离开主对角线时两边都
         // 还没走过 i 和 j，所以格子不超过 M(较小者) + sum + tail - open - extend * d。

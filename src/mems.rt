@@ -140,7 +140,7 @@ impl Kmers {
     }
 
     #[inline(always)]
-    fn start(&self, i: usize) -> u64 {
+    pub fn start(&self, i: usize) -> u64 {
         let mut row = unsafe { *self.starts.as_ptr().add(i) } as u64;
         if self.wraps.len() > 0 {
             let mut j = 0;
@@ -154,7 +154,7 @@ impl Kmers {
 
     /// 编码为 `code` 的一项和它后面 16 项以内的边界都没有例外
     #[inline(always)]
-    fn regular(&self, code: usize) -> bool {
+    pub fn regular(&self, code: usize) -> bool {
         let block = Simd::<u32, 16>::splat((code >> 4) as u32);
         let odd = Simd::from_array(self.odd);
         !(odd.simd_eq(block) | odd.simd_eq(block + Simd::splat(1))).any()
@@ -162,7 +162,7 @@ impl Kmers {
 
     /// 编码为 code 的序列去掉最后 j 个碱基以后出现几次。要 `regular`
     #[inline(always)]
-    fn size(&self, code: usize, j: usize) -> u64 {
+    pub fn size(&self, code: usize, j: usize) -> u64 {
         let from = code >> (2 * j) << (2 * j);
         self.start(from + (1 << (2 * j))) - self.start(from)
     }

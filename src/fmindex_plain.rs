@@ -72,7 +72,7 @@ impl Plain {
     }
 
     /// bwt_invPsi
-    fn inv_psi(&self, k: u64) -> u64 {
+    pub fn inv_psi(&self, k: u64) -> u64 {
         if k == self.primary {
             return 0;
         }

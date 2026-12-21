@@ -20,6 +20,10 @@ lam_se250	quick	.	mem idx/lambda reads/lam_se250.fq
 lam_pe250	quick	.	mem idx/lambda reads/lam_pe250_1.fq reads/lam_pe250_2.fq
 lam_long_pacbio	quick	.	mem -x pacbio idx/lambda reads/lam_long.fq
 
+# 路径离开主对角线一小段又回来，到头与切除的得分相同或只差 1 分；曾经有一条延伸的捷径在这里出错
+lam_detour	quick	.	mem idx/lambda etc/detour.fq
+lam_detour_a	quick	.	mem -a -L 0,10 idx/lambda etc/detour.fq
+
 # 多 contig 合成参考：常规与构造的边界语料（默认参数）
 mul_se100	quick	.	mem idx/multi reads/mul_se100.fq
 mul_pe150	quick	.	mem idx/multi reads/mul_pe150_1.fq reads/mul_pe150_2.fq

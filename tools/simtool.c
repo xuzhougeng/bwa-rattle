@@ -7,6 +7,7 @@
  * simtool mutate SEED SUB INDEL             stdin 裸序列 → stdout，SUB/INDEL 为每万碱基的概率
  * simtool revcomp                           stdin 裸序列 → stdout
  * simtool sim [选项] REF.fa                 模拟 reads，见 usage()
+ * simtool eval [-r 比例] IN.sam             用 sim -T 写在名字里的真实位置评估准确率，见 main_eval()
  */
 #include <ctype.h>
 #include <stdint.h>
@@ -118,8 +119,8 @@ static char *slurp(int64_t *len)
 }
 
 /* ---- 模拟 ---- */
-enum { M_NORMAL, M_CHIMERA, M_RANDOM, M_JUNCTION, M_RESCUE, M_HALFRAND, M_BIGINDEL, M_NOISE };
-static const char *mode_name[] = { "normal", "chimera", "random", "junction", "rescue", "halfrand", "bigindel", "noise", 0 };
+enum { M_NORMAL, M_CHIMERA, M_RANDOM, M_JUNCTION, M_RESCUE, M_HALFRAND, M_BIGINDEL, M_NOISE, M_DETOUR };
+static const char *mode_name[] = { "normal", "chimera", "random", "junction", "rescue", "halfrand", "bigindel", "noise", "detour", 0 };
 enum { O_FR, O_RF, O_FF, O_MIX };
 static const char *ori_name[] = { "fr", "rf", "ff", "mix", 0 };
 
@@ -127,7 +128,7 @@ typedef struct {
 	int mode, ori, n, sub, ins, del, nrate, max_n, min_lower;
 	int lmin[2], lmax[2];
 	int64_t isize, isd;
-	int comment, fasta, suffix;
+	int comment, fasta, suffix, truth;
 	const char *prefix;
 } opt_t;
 
@@ -146,6 +147,8 @@ static int lookup(const char **names, const char *s)
 	return 0;
 }
 
+static int64_t tmpl_end; /* 最近一次 read_tmpl 停在哪里（不含） */
+
 /* 从绝对坐标 pos 起沿 dir(+1/-1) 读模板，带误差地追加 len 个碱基；
  * [lo,hi) 是允许的模板范围，越界返回 0。 */
 static int read_tmpl(const opt_t *o, str_t *out, int64_t pos, int dir, int len, int64_t lo, int64_t hi)
@@ -161,6 +164,7 @@ static int read_tmpl(const opt_t *o, str_t *out, int64_t pos, int dir, int len, 
 		if (chance(o->sub)) c = other_base(c);
 		push(out, c); ++k;
 	}
+	tmpl_end = pos;
 	return 1;
 }
 
@@ -227,6 +231,28 @@ static int bigindel_read(const opt_t *o, str_t *r, int64_t pos, int dir, int len
 	return read_tmpl(o, r, pos, dir, len - l1 - size, lo, hi);
 }
 
+/* 一到三处“一插一缺”，多数在两端 45 bp 以内、相隔 3–18 bp：路径离开对角线一小段又回来，
+ * 绕与不绕、到头与切除的得分相差很小。长度不变。 */
+static void detour_read(str_t *r)
+{
+	int i, n = 1 + rndn(3);
+	for (i = 0; i < n; ++i) {
+		int size = chance(7500)? 1 : 2 + rndn(3), gap = size + 3 + rndn(16), room, x;
+		if (gap + 2 > r->l) return;
+		room = chance(8000) && r->l > 45? 45 : r->l;
+		if (room <= gap) room = r->l;
+		x = rndn(room - gap);
+		if (rndn(2)) x = r->l - gap - x;
+		if (rndn(2)) { /* 先插入后缺失 */
+			memmove(r->s + x + size, r->s + x, gap - size);
+			while (size > 0) r->s[x + --size] = rand_base();
+		} else {
+			memmove(r->s + x, r->s + x + size, gap - size);
+			while (size > 0) r->s[x + gap - size--] = rand_base();
+		}
+	}
+}
+
 static void emit(const opt_t *o, FILE *fp, int64_t id, int mate, const char *tag, const str_t *r)
 {
 	int i;
@@ -258,9 +284,10 @@ static int usage(void)
 "  -s/-i/-D INT  substitution/insertion/deletion rate per 10000 bases\n"
 "  -N INT    per-10000 rate of turning a base to N\n"
 "  -x INT    max %% of N in a template window [5] -w INT   min %% of lower-case (repeat) bases [0]\n"
-"  -M STR    normal|chimera|random|junction|rescue|halfrand|bigindel|noise\n"
+"  -M STR    normal|chimera|random|junction|rescue|halfrand|bigindel|noise|detour\n"
 "  -r STR    fr|rf|ff|mix                         -S INT   seed     -p STR   name prefix\n"
-"  -c        add FASTQ comments   -f  FASTA output   -2  add /1 /2 name suffixes\n");
+"  -c        add FASTQ comments   -f  FASTA output   -2  add /1 /2 name suffixes\n"
+"  -T        name reads PREFIXid:CONTIG:BEG:END:STRAND[:BEG2:END2:STRAND2] (1-based, for simtool eval)\n");
 	return 1;
 }
 
@@ -274,7 +301,7 @@ static int main_sim(int argc, char *argv[])
 
 	memset(&o, 0, sizeof o); memset(r, 0, sizeof r);
 	o.n = 1; o.lmin[0] = o.lmax[0] = 100; o.isize = 350; o.isd = 50; o.max_n = 5; o.prefix = "r";
-	while ((c = getopt(argc, argv, "o:O:I:n:l:L:m:d:s:i:D:N:x:w:M:r:S:p:cf2")) >= 0) {
+	while ((c = getopt(argc, argv, "o:O:I:n:l:L:m:d:s:i:D:N:x:w:M:r:S:p:cf2T")) >= 0) {
 		if (c == 'o') fo[0] = optarg;
 		else if (c == 'O') fo[1] = optarg;
 		else if (c == 'I') fo[2] = optarg;
@@ -301,9 +328,11 @@ static int main_sim(int argc, char *argv[])
 		else if (c == 'c') o.comment = 1;
 		else if (c == 'f') o.fasta = 1;
 		else if (c == '2') o.suffix = 1;
+		else if (c == 'T') o.truth = 1;
 		else return usage();
 	}
 	if (optind != argc - 1) return usage();
+	if (o.truth && o.mode != M_NORMAL) die("-T needs normal mode");
 	if (!has_l2) o.lmin[1] = o.lmin[0], o.lmax[1] = o.lmax[0];
 	load_fasta(argv[optind]);
 	for (i = 0; i < 3; ++i)
@@ -313,7 +342,9 @@ static int main_sim(int argc, char *argv[])
 	for (i = 0; i < o.n; ++i) {
 		int l[2], rid = 0, k, flip, done = 0, weird;
 		int64_t p = 0, isize = 0;
-		char tag[64];
+		int64_t from[2], to[2];
+		int rev[2];
+		char tag[1200];
 		for (k = 0; k < 2; ++k) l[k] = o.lmin[k] + rndn(o.lmax[k] - o.lmin[k] + 1);
 		flip = rndn(2);      /* 片段来自哪条链 */
 		weird = rndn(2);     /* rescue/halfrand 模式下哪一端是坏的 */
@@ -364,11 +395,17 @@ static int main_sim(int argc, char *argv[])
 				if (o.mode == M_CHIMERA && chance(4000)) chimera_read(&o, &r[k], l[k]);
 				else if (o.mode == M_HALFRAND && k == weird) random_read(&r[k], l[k]);
 				else if (o.mode == M_BIGINDEL && chance(5000)) done &= bigindel_read(&o, &r[k], beg, dir, l[k], lo, hi);
-				else done &= read_tmpl(&o, &r[k], beg, dir, l[k], lo, hi);
+				else {
+					done &= read_tmpl(&o, &r[k], beg, dir, l[k], lo, hi);
+					rev[k] = dir < 0;
+					from[k] = rev[k]? tmpl_end + 1 : beg;
+					to[k] = rev[k]? beg + 1 : tmpl_end;
+				}
 				if (o.mode == M_NOISE && r[k].l >= 100) { /* 中段 60–119 bp 换成随机序列：得分回落正好在 Z-drop(100) 上下 */
 					int j, n = 60 + rndn(60), b = r[k].l / 4 + rndn(r[k].l / 2 - n);
 					for (j = b; j < b + n; ++j) r[k].s[j] = rand_base();
 				}
+				if (o.mode == M_DETOUR) detour_read(&r[k]);
 				if (o.mode == M_RESCUE && k == weird) { /* 每 12–17 bp 一个错配：没有 19-mer 种子，只能靠 mate rescue */
 					int j;
 					for (j = 5 + rndn(8); j < r[k].l; j += 12 + rndn(6)) r[k].s[j] = other_base(r[k].s[j]);
@@ -379,7 +416,12 @@ static int main_sim(int argc, char *argv[])
 			int j;
 			if (o.nrate) for (j = 0; j < r[k].l; ++j) if (chance(o.nrate)) r[k].s[j] = 'N';
 		}
-		if (o.mode == M_RANDOM || (o.mode == M_CHIMERA && !pe)) snprintf(tag, sizeof tag, "%s", mode_name[o.mode]);
+		if (o.truth) {
+			int n = snprintf(tag, sizeof tag, "%s", ctg[rid].name);
+			for (k = 0; k < (pe? 2 : 1); ++k)
+				n += snprintf(tag + n, sizeof tag - n, ":%lld:%lld:%c", (long long)(from[k] - ctg[rid].off + 1),
+						(long long)(to[k] - ctg[rid].off), "+-"[rev[k]]);
+		} else if (o.mode == M_RANDOM || (o.mode == M_CHIMERA && !pe)) snprintf(tag, sizeof tag, "%s", mode_name[o.mode]);
 		else snprintf(tag, sizeof tag, "%d:%lld:%lld:%c", o.mode == M_JUNCTION? -1 : rid,
 				(long long)(o.mode == M_JUNCTION? p : p - ctg[rid].off), (long long)isize, "+-"[flip]);
 		emit(&o, fp[0], i, 0, tag, &r[0]);
@@ -389,6 +431,96 @@ static int main_sim(int argc, char *argv[])
 	}
 	for (i = 0; i < 3; ++i)
 		if (fp[i] && (ferror(fp[i]) || fclose(fp[i]) != 0)) die("write error");
+	return 0;
+}
+
+/* ---- 准确率 ---- */
+
+/* 取 s 里从右数第 n 个冒号，没有则返回 0 */
+static char *colon(char *s, char *end, int n)
+{
+	while (end > s) if (*--end == ':' && --n == 0) return end;
+	return 0;
+}
+
+/* 判定标准（对所有程序相同，与 paftools.js mapeval 的默认标准一致）：
+ *   每一端只看它的主记录（FLAG 没有 0x100 和 0x800）。
+ *   contig 和链都对，并且比对到的参考区间与真实区间的交集超过并集的 10%（-r 可改），算正确，否则算错误。
+ *   比对区间由 POS 和 CIGAR 里的 M/D/N/=/X 得出，不含剪掉的部分。
+ *   没有比对上的（0x4）不算错误，只算没有比对。
+ * 输出按 MAPQ 从高到低累计。每行：MAPQ 下限、上一行以来的条数和错误数、累计的条数、错误数、
+ * 累计错误数/累计条数、累计条数/总条数。-q 把下一档没有错误的行并到下面去，免得表太长。 */
+static int main_eval(int argc, char *argv[])
+{
+	static int64_t n_q[256], bad_q[256];
+	int64_t total = 0, unmapped = 0, n = 0, bad = 0, tier = 0, tier_bad = 0;
+	int c, brief = 0, q;
+	double ratio = 0.1;
+	char *line = 0;
+	size_t cap = 0;
+	FILE *fp;
+
+	while ((c = getopt(argc, argv, "r:q")) >= 0) {
+		if (c == 'r') ratio = atof(optarg);
+		else if (c == 'q') brief = 1;
+		else return usage();
+	}
+	if (optind != argc - 1) return usage();
+	fp = strcmp(argv[optind], "-") == 0? stdin : fopen(argv[optind], "r");
+	if (fp == 0) die("cannot open SAM");
+	while (getline(&line, &cap, fp) > 0) {
+		char *f[6], *p = line, *name, *contig, *t, *end;
+		int i, flag, pe, strand;
+		int64_t beg, len = 0, tb, te, inter, uni;
+		if (*p == '@') continue;
+		for (i = 0; i < 6; ++i) {
+			f[i] = p;
+			if ((p = strchr(p, '\t')) == 0) die("bad SAM line");
+			*p++ = 0;
+		}
+		flag = atoi(f[1]);
+		if (flag & 0x900) continue;
+		++total;
+		if (flag & 4) { ++unmapped; continue; }
+		name = f[0]; end = name + strlen(name);
+		if (end - name > 2 && end[-2] == '/') end -= 2;
+		*end = 0;
+		pe = flag & 1;
+		/* 从右往左拆，contig 的名字里可以有冒号 */
+		t = colon(name, end, pe? 6 : 3);
+		contig = strchr(name, ':');
+		if (t == 0 || contig == 0 || contig >= t) die("read names were not written by simtool sim -T");
+		++contig;
+		*t++ = 0;
+		if (pe && (flag & 0x80)) t = colon(t, end, 3) + 1;
+		if (sscanf(t, "%lld:%lld:%c", (long long *)&tb, (long long *)&te, &(char){0}) != 3) die("bad true position");
+		strand = strchr(strchr(t, ':') + 1, ':')[1] == '-';
+		--tb;
+		beg = atoll(f[3]) - 1;
+		for (p = f[5]; *p && *p != '*'; ++p) {
+			int64_t l = strtoll(p, &p, 10);
+			if (*p == 'M' || *p == 'D' || *p == 'N' || *p == '=' || *p == 'X') len += l;
+		}
+		inter = (beg + len < te? beg + len : te) - (beg > tb? beg : tb);
+		uni = (beg + len > te? beg + len : te) - (beg < tb? beg : tb);
+		q = atoi(f[4]) & 255;
+		++n_q[q];
+		if (strcmp(f[2], contig) != 0 || strand != !!(flag & 16) || inter <= 0 || inter <= ratio * uni) ++bad_q[q];
+	}
+	if (ferror(fp)) die("read error");
+	printf("# reads %lld  unmapped %lld  (correct: same contig and strand, overlap/union > %g)\n", (long long)total, (long long)unmapped, ratio);
+	printf("mapq\tmapped\twrong\tcum_mapped\tcum_wrong\terror_rate\tmapped_fraction\n");
+	for (q = 255; q >= 0; --q) {
+		int lower;
+		if (n_q[q] == 0) continue;
+		n += n_q[q]; bad += bad_q[q];
+		tier += n_q[q]; tier_bad += bad_q[q];
+		for (lower = q - 1; lower >= 0 && n_q[lower] == 0; --lower) {}
+		if (brief && lower >= 0 && bad_q[lower] == 0) continue;
+		printf("%d\t%lld\t%lld\t%lld\t%lld\t%.3e\t%.6f\n", q, (long long)tier, (long long)tier_bad, (long long)n, (long long)bad,
+				(double)bad / n, (double)n / total);
+		tier = tier_bad = 0;
+	}
 	return 0;
 }
 
@@ -438,6 +570,7 @@ int main(int argc, char *argv[])
 	int ret;
 	if (argc < 2) return usage();
 	if (strcmp(argv[1], "sim") == 0) ret = main_sim(argc - 1, argv + 1);
+	else if (strcmp(argv[1], "eval") == 0) ret = main_eval(argc - 1, argv + 1);
 	else if (strcmp(argv[1], "cut") == 0) ret = main_cut(argc - 1, argv + 1);
 	else if (strcmp(argv[1], "mutate") == 0) ret = main_mutate(argc - 1, argv + 1);
 	else if (strcmp(argv[1], "revcomp") == 0) ret = main_revcomp();

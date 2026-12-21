@@ -44,9 +44,9 @@ abspath() { # 已存在文件的绝对路径（不解析最后一级符号链接
 build_tools() {
 	local t cc=${CC:-cc}
 	mkdir -p "$TOOLS_BIN"
-	for t in runcase simtool; do
+	for t in runcase simtool bwt2mem2; do
 		if [ ! -x "$TOOLS_BIN/$t" ] || [ "$ROOT/tools/$t.c" -nt "$TOOLS_BIN/$t" ]; then
-			"$cc" -O2 -Wall -o "$TOOLS_BIN/$t.tmp.$$" "$ROOT/tools/$t.c" || die "cannot compile tools/$t.c"
+			"$cc" -O2 -Wall -pthread -o "$TOOLS_BIN/$t.tmp.$$" "$ROOT/tools/$t.c" || die "cannot compile tools/$t.c"
 			mv "$TOOLS_BIN/$t.tmp.$$" "$TOOLS_BIN/$t"
 		fi
 	done

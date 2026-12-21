@@ -1,6 +1,7 @@
-# bench.sh 的用例：id <TAB> bwa 之后的参数；@T@ 由 bench.sh 换成线程数。
-# 都用 -K 固定批大小，使工作量与线程数无关。
-eco_pe150	mem -t @T@ -K 10000000 idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq
-h21_pe150	mem -t @T@ -K 10000000 idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq
-h21_se250	mem -t @T@ -K 10000000 idx/chr21 reads/h21_se250.fq
-h21_ont	mem -t @T@ -K 10000000 -x ont2d idx/chr21 reads/h21_ont.fq
+# bench.sh 的用例：id <TAB> bwa 之后的参数 <TAB> minibwa 之后的参数；@T@ 由 bench.sh 换成线程数。
+# 都用 -K 固定批大小，使工作量与线程数无关。minibwa 用它推荐的 map 和默认参数（见 scripts/build_ref_minibwa.sh），
+# 那一列写 - 表示不跑：它不支持错误多的长读段。
+eco_pe150	mem -t @T@ -K 10000000 idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq	map -t @T@ idx/ecoli reads/eco_pe150_1.fq reads/eco_pe150_2.fq
+h21_pe150	mem -t @T@ -K 10000000 idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq	map -t @T@ idx/chr21 reads/h21_pe150_1.fq reads/h21_pe150_2.fq
+h21_se250	mem -t @T@ -K 10000000 idx/chr21 reads/h21_se250.fq	map -t @T@ idx/chr21 reads/h21_se250.fq
+h21_ont	mem -t @T@ -K 10000000 -x ont2d idx/chr21 reads/h21_ont.fq	-
