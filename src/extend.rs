@@ -170,6 +170,8 @@ struct Job {
     sc0: i32,
     /// 这一轮已经交出去等结果了
     queued: bool,
+    /// 下一步不能成批算：轮到它时才算
+    alone: bool,
 }
 
 /// 一条链用到的参考序列：`rseq[at..at + (hi - lo)]` 是 [lo, hi)
@@ -187,7 +189,8 @@ const AHEAD: usize = 64;
 
 /// mem_chain2aln 拆成几步：一条 read 的各条链依次走，要延伸种子时停下，把要算的交出去，结果交回来再接着走。
 /// 这样许多条 read 的延伸可以凑在一起算。种子要不要延伸，要看前面得到的区域，仍然按 C 的次序判断；
-/// 后面各条链得分最高的种子多半要延伸，先算着，轮到它时直接用。
+/// 后面各条链得分最高的种子多半要延伸，先算着，轮到它时直接用。先算只为凑满一批：不能成批的（查询长或得分高）
+/// 逐条算没有便宜可占，用不上时就白算了，所以留到轮到它时再算。长读段的延伸大多如此。
 pub struct Walk {
     chains: Vec<Chain>,
     seeds: Vec<Seed>,
@@ -364,7 +367,7 @@ impl Walk {
         let ch = self.chains[c];
         let s = self.seeds[ch.from + (self.orders[ch.from + k] as u32 as usize)];
         let mut job = Job {
-            c, k, s, a: Region::default(), aw: [opt.w, opt.w], side: Side::Left, tries: 0, prev: -1, sc0: 0, queued: false,
+            c, k, s, a: Region::default(), aw: [opt.w, opt.w], side: Side::Left, tries: 0, prev: -1, sc0: 0, queued: false, alone: false,
         };
         job.a.rid = ch.rid;
         if s.qbeg == 0 {
@@ -394,6 +397,12 @@ impl Walk {
                 self.first_job[c] = self.add_job(opt, l_query, c, n - 1);
             }
         }
+    }
+
+    /// 第 j 次延伸留着没算，而种子已经跳过，不会再用到了
+    fn dropped(&self, j: usize) -> bool {
+        let job = &self.jobs[j];
+        job.alone && (job.c < self.c || (job.c == self.c && job.k > self.k))
     }
 
     /// 第 j 次延伸下一步要算的，追加查询和目标到 `seqs`
@@ -446,6 +455,7 @@ impl Walk {
         let sp = self.spans_of[self.jobs[j].c];
         let job = &mut self.jobs[j];
         job.queued = false;
+        job.alone = false;
         let s = job.s;
         if job.side == Side::Left {
             debug!(
@@ -621,11 +631,11 @@ pub fn wave(
                 break;
             };
             walk.speculate(opt, l_query);
-            // 各个还没算完的延伸都交出下一步；能马上算的就地算
+            // 各个还没算完的延伸都交出下一步；能马上算的就地算，不能成批的只算正等着的那一个
             let mut j = walk.live;
             while j < walk.jobs.len() {
-                if walk.jobs[j].side == Side::Done || walk.jobs[j].queued {
-                    if j == walk.live && walk.jobs[j].side == Side::Done {
+                if walk.jobs[j].side == Side::Done || walk.jobs[j].queued || (walk.jobs[j].alone && j != real) {
+                    if j == walk.live && (walk.jobs[j].side == Side::Done || walk.dropped(j)) {
                         walk.live += 1;
                     }
                     j += 1;
@@ -647,6 +657,12 @@ pub fn wave(
                     wants.push(x);
                     owners.push((r, j as u32));
                     walk.jobs[j].queued = true;
+                    j += 1;
+                    continue;
+                }
+                if j != real {
+                    seqs.truncate(from);
+                    walk.jobs[j].alone = true;
                     j += 1;
                     continue;
                 }
