@@ -132,9 +132,7 @@ pub fn extend_rest(
     give_up: i32,
 ) -> Extension {
     let over = match course(buf, opt, query, target, w, end_bonus, h0) {
-        Course::Straight([score, end, gscore]) => {
-            return Extension { score, qle: end, tle: end, gtle: query.len() as i32, gscore, max_off: 0 };
-        }
+        Course::Straight(x) => return along_diagonal(query, x),
         Course::Banded(over) => over,
         Course::Unknown => 0,
     };
@@ -194,6 +192,19 @@ pub fn extend_diagonal(opt: &MemOpt, query: &[u8], target: &[u8], w: i32, h0: i3
         start = i + 1;
     }
     Some(Extension { score: max, qle: at as i32, tle: at as i32, gtle: qlen as i32, gscore: h, max_off: 0 })
+}
+
+/// 最优路径不离开主对角线时的结果
+fn along_diagonal(query: &[u8], [score, end, gscore]: [i32; 3]) -> Extension {
+    Extension { score, qle: end, tle: end, gtle: query.len() as i32, gscore, max_off: 0 }
+}
+
+/// 只侦察：最优路径不离开主对角线时就有结果
+pub fn extend_straight(buf: &mut KswBuf, opt: &MemOpt, query: &[u8], target: &[u8], w: i32, end_bonus: i32, h0: i32) -> Option<Extension> {
+    match course(buf, opt, query, target, w, end_bonus, h0) {
+        Course::Straight(x) => Some(along_diagonal(query, x)),
+        _ => None,
+    }
 }
 
 /// 先侦察一遍，看最优路径是不是不离开主对角线，或者不会走远

@@ -50,7 +50,7 @@ fn chain_read(opt: &MemOpt, index: &Index, seq: &[u8], i: usize, scratch: &mut S
     if walks.len() <= k {
         walks.resize_with(k + 1, Walk::new);
     }
-    walks[k].start(opt, refseq, seq.len() as i32, chains);
+    walks[k].start(seq.len() as i32, chains);
 }
 
 /// mem_align1_core 的后一半：延伸完的区域去重
@@ -70,6 +70,33 @@ fn finish_read(opt: &MemOpt, index: &Index, seq: &[u8], mut regions: Vec<Region>
     regions
 }
 
+/// 第 r 份 walk 往前走；走完了就去重，结果放进 `w`，返回 true
+fn step(opt: &MemOpt, index: &Index, seq: &[u8], scratch: &mut Scratch, r: usize, w: &mut Work) -> bool {
+    let Scratch { align, walks, waves, .. } = scratch;
+    if !waves.step(opt, &index.refseq, seq, &mut walks[r], r, &mut align.ksw) {
+        return false;
+    }
+    let regions = walks[r].take_regions();
+    w.regions = finish_read(opt, index, seq, regions, scratch);
+    w.place = pair::place(opt, &w.regions);
+    true
+}
+
+/// 算出攒着的延伸，等着的各条 read 接着走。`waiting` 里是（第几份 walk，组里第几条 read）
+fn solve(
+    opt: &MemOpt, index: &Index, group: &[Read], scratch: &mut Scratch, work: &mut [Work], waiting: &mut Vec<(usize, usize)>, free: &mut Vec<usize>,
+) {
+    let Scratch { align, walks, waves, .. } = scratch;
+    waves.solve(opt, walks, &mut align.ksw);
+    waiting.retain(|&(r, k)| {
+        let done = step(opt, index, group[k].seq, scratch, r, &mut work[k]);
+        if done {
+            free.push(r);
+        }
+        !done
+    });
+}
+
 fn debug_name(before: &str, name: &[u8], after: &str) {
     if out::debugging() {
         let mut line = before.as_bytes().to_vec();
@@ -79,11 +106,13 @@ fn debug_name(before: &str, name: &[u8], after: &str) {
     }
 }
 
-/// 一起延伸的一组最多多少条 read、多少碱基
-const WAVE_READS: usize = 256;
-const WAVE_BASES: usize = 40000;
-/// 一起延伸的 read 保持多少条
-const POOL: usize = 128;
+/// 找种子的一组最多多少条 read、多少碱基
+const SEED_READS: usize = 256;
+const SEED_BASES: usize = 40000;
+/// 一起延伸的一组最多是找种子的几组那么大
+const WAVE: usize = 4;
+/// 攒够这么多次延伸就成批算一次
+const FULL: usize = 256;
 
 /// 把一批 read 分组，返回各组的起点和最后的终点。一组最多 `most` 条，碱基数到了 `bases` 就不再加；
 /// 组太大则各线程的活不匀。`paired` 时不拆开一对
@@ -94,6 +123,26 @@ fn groups(reads: &[Read], most: usize, bases: usize, paired: bool) -> Vec<usize>
         if (n >= most || size >= bases) && !(paired && i & 1 == 1) {
             starts.push(i);
             (n, size) = (0, 0);
+        }
+        n += 1;
+        size += s.seq.len();
+    }
+    starts.push(reads.len());
+    starts
+}
+
+/// 一起延伸的各组，格式同上。组大些容易凑满一批，但各线程的活会不匀，所以随剩下的碱基数变小：
+/// 不超过每个线程平均还剩的 1/32，最小是找种子的一组
+fn wave_groups(reads: &[Read], threads: usize) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut left: usize = reads.iter().map(|s| s.seq.len()).sum();
+    let limit = |left: usize| (left / (threads * 32)).clamp(SEED_BASES, WAVE * SEED_BASES);
+    let (mut n, mut size, mut bases) = (0, 0, limit(left));
+    for (i, s) in reads.iter().enumerate() {
+        if n >= bases / (SEED_BASES / SEED_READS) || size >= bases {
+            starts.push(i);
+            left -= size;
+            (n, size, bases) = (0, 0, limit(left));
         }
         n += 1;
         size += s.seq.len();
@@ -148,8 +197,8 @@ fn process(job: &Job, opt: &MemOpt, reads: &[Read], done: i64, scratch: &mut [Sc
     work.resize_with(reads.len(), Work::default);
 
     // 种子按小组找；链的延伸按大组一起走，凑满成批算的延伸
-    let (most, bases) = if out::debugging() { (256, 40000) } else { (WAVE_READS, WAVE_BASES) };
-    sched::for_each_group(scratch, &mut work, &groups(reads, most, bases, false), |scratch, from, w| {
+    let starts = if out::debugging() { groups(reads, SEED_READS, SEED_BASES, false) } else { wave_groups(reads, scratch.len()) };
+    sched::for_each_group(scratch, &mut work, &starts, |scratch, from, w| {
         let group = &reads[from..from + w.len()];
         let seqs: Vec<&[u8]> = group.iter().map(|s| s.seq).collect();
         if out::debugging() {
@@ -168,32 +217,29 @@ fn process(job: &Job, opt: &MemOpt, reads: &[Read], done: i64, scratch: &mut [Sc
             }
             return;
         }
-        // 池里保持一些正在延伸的 read，走完一条就从后面补进来，每一轮都凑得满
-        let small = groups(group, 256, 40000, false);
-        let (mut pool, mut done) = (Vec::new(), Vec::new());
-        let mut next = 0;
-        loop {
-            while pool.len() < POOL && next + 1 < small.len() {
-                let (a, b) = (small[next], small[next + 1]);
-                next += 1;
-                scratch.located.find(opt, &index.fm, &index.refseq, &seqs[a..b]);
-                for k in a..b {
-                    chain_read(opt, index, group[k].seq, k - a, scratch, k);
-                    pool.push(k as u32);
+        // 每条 read 先自己往前走，多数当场就走完了；要等成批延伸的留在 `waiting` 里，攒够一批再算。
+        // 走完的那份 Walk 马上给下一条用，它还在缓存里
+        let small = groups(group, SEED_READS, SEED_BASES, false);
+        scratch.waves.prepare(opt);
+        let (mut waiting, mut free) = (Vec::new(), Vec::new());
+        for ends in small.windows(2) {
+            let (a, b) = (ends[0], ends[1]);
+            scratch.located.find(opt, &index.fm, &index.refseq, &seqs[a..b]);
+            for k in a..b {
+                let r = free.pop().unwrap_or(waiting.len());
+                chain_read(opt, index, group[k].seq, k - a, scratch, r);
+                if step(opt, index, group[k].seq, scratch, r, &mut w[k]) {
+                    free.push(r);
+                } else {
+                    waiting.push((r, k));
+                }
+                while scratch.waves.waiting() >= FULL {
+                    solve(opt, index, group, scratch, w, &mut waiting, &mut free);
                 }
             }
-            if pool.is_empty() {
-                break;
-            }
-            let Scratch { align, walks, waves, .. } = scratch;
-            extend::wave(opt, &index.refseq, &seqs, walks, &mut pool, &mut done, &mut align.ksw, waves);
-            for &k in done.iter() {
-                let k = k as usize;
-                let regions = scratch.walks[k].take_regions();
-                w[k].regions = finish_read(opt, index, group[k].seq, regions, scratch);
-                w[k].place = pair::place(opt, &w[k].regions);
-            }
-            done.clear();
+        }
+        while !waiting.is_empty() {
+            solve(opt, index, group, scratch, w, &mut waiting, &mut free);
         }
     });
     if paired {

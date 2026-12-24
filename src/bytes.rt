@@ -92,6 +92,24 @@ pub fn mismatch(a: &[u8], b: &[u8], from: usize) -> usize {
     n
 }
 
+/// a 与 b（同样长的部分）有几处不同。超过 `most` 就不再数，返回的数也超过 `most`
+#[inline]
+pub fn differences(a: &[u8], b: &[u8], most: u32) -> u32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let (p, q) = (a.as_ptr(), b.as_ptr());
+    let (mut i, mut count) = (0usize, 0u32);
+    while i + 32 <= n && count <= most {
+        let same = unsafe { load(p.add(i)).simd_eq(load(q.add(i))) }.to_bitmask() as u32;
+        count += (!same).count_ones();
+        i += 32;
+    }
+    while i < n && count <= most {
+        count += unsafe { *p.add(i) != *q.add(i) } as u32;
+        i += 1;
+    }
+    count
+}
+
 /// 各编码（小于 8）按 `letters` 换成字符，接到 `out` 后面；`reverse` 时倒着来
 pub fn spell(codes: &[u8], letters: &[u8; 16], reverse: bool, out: &mut Vec<u8>) {
     let n = codes.len();
